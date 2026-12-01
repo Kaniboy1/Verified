@@ -9,6 +9,11 @@ Settings come from environment variables (never from the repo):
   VERIFIED_FF1_KEY      hex AES key (16, 24 or 32 bytes) for serial scrambling
   VERIFIED_SHORT_CODE_KEY  hex key (at least 16 bytes) for short-code hashing;
                         without it short codes are switched off
+Or, instead of the four key variables above (signing, current, FF1, short
+code), a sealed key vault (ticket E1):
+  VERIFIED_VAULT_FILE         the sealed vault file
+  VERIFIED_VAULT_MASTER_FILE  file holding the vault's master key as hex,
+                              kept apart from the vault file
 Keys here are the software versions; an HSM or vault replaces them later.
 """
 
@@ -21,19 +26,35 @@ from verified.pg_registry import PgRegistry
 from verified.serials import SerialIssuer
 
 
-def build():
-    dsn = os.environ["VERIFIED_DSN"]
+def keys_from_vault():
+    from verified.vault import SoftwareVault
+
+    with open(os.environ["VERIFIED_VAULT_MASTER_FILE"]) as f:
+        master = bytes.fromhex(f.read().strip())
+    vault = SoftwareVault.open(os.environ["VERIFIED_VAULT_FILE"], master)
+    return vault.signer(), vault.permuter(), vault.hasher(), vault.current_signing_id
+
+
+def keys_from_environment():
     keys = {}
     for pair in os.environ["VERIFIED_SIGNING_KEYS"].split(","):
         key_id, hex_key = pair.split(":")
         keys[key_id.strip()] = bytes.fromhex(hex_key.strip())
-    signer = SoftwareSigner(keys)
     permuter = SoftwarePermuter(bytes.fromhex(os.environ["VERIFIED_FF1_KEY"]))
-    apply_migrations(dsn)
-    serials = SerialIssuer(permuter, PgCounter(dsn))
     short_key = os.environ.get("VERIFIED_SHORT_CODE_KEY", "")
     hasher = SoftwareHasher(bytes.fromhex(short_key)) if short_key else None
-    registry = PgRegistry(dsn, serials, signer, os.environ["VERIFIED_CURRENT_KEY"], hasher=hasher)
+    return SoftwareSigner(keys), permuter, hasher, os.environ["VERIFIED_CURRENT_KEY"]
+
+
+def build():
+    dsn = os.environ["VERIFIED_DSN"]
+    if os.environ.get("VERIFIED_VAULT_FILE"):
+        signer, permuter, hasher, current_key = keys_from_vault()
+    else:
+        signer, permuter, hasher, current_key = keys_from_environment()
+    apply_migrations(dsn)
+    serials = SerialIssuer(permuter, PgCounter(dsn))
+    registry = PgRegistry(dsn, serials, signer, current_key, hasher=hasher)
     return create_app(registry, os.environ["VERIFIED_DOMAIN"], os.environ.get("VERIFIED_API_KEY", ""))
 
 

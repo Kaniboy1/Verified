@@ -72,7 +72,7 @@ def pg_clean(pg_dsn):
         for table in (
             "line_reports", "codes", "blocks", "batches", "short_codes", "inner_codes",
             "receipts", "tag_requests", "cases", "flags", "offline_packs", "shipments",
-            "registered_devices", "accounts", "parties", "products",
+            "registered_devices", "key_approvals", "key_requests", "accounts", "parties", "products",
         ):
             conn.execute(f"DELETE FROM {table}")
         conn.execute("ALTER SEQUENCE serial_counter RESTART WITH 0")
