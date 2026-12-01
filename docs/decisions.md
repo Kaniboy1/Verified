@@ -21,6 +21,7 @@ Choices made while building tickets A1 to A5. Each is a proposal for the product
 | D-15 | A PIN is stored as scrypt over a keyed digest (HMAC with a pepper). The pepper is held with the other keys, not in the database. | A 4-digit PIN has only 10,000 values, so a stolen database could be cracked in seconds without the pepper. | D1 |
 | D-16 | Five wrong tries lock an account for 15 minutes. Wrong PIN, unknown login, locked and suspended all show the same message. | Matches the carton seal rule. The same message stops a caller finding out which logins exist. The reason goes to the audit log only. | D1 |
 | D-17 | PINs live on `accounts`, not `parties`. The `pin_hash` column on `parties` is dropped. | A company can have several staff, each with their own PIN. | D1 |
+| D-18 | Keys live in a sealed software vault behind Signer, Permuter and Hasher interfaces. Any key change needs two different admins to approve within 24 hours, is audit-logged, and a signing key ID is never reused. Existing keys are imported unchanged. | Keys are no longer plain text in an environment file, and no one person can change them. An HSM replaces the vault later without touching the registry. Who holds the root key and admin role is open. | E1 |
 
 ## Left to later tickets
 
@@ -29,5 +30,5 @@ Choices made while building tickets A1 to A5. Each is a proposal for the product
 - C2: seal attempt counters move to Redis.
 - D1: sign-in by phone or one-time code for the public apps, and PIN reset by an admin, come with registration in Sprint 2. Rate limits per IP are C2.
 - D2: schedule the head copy and the verifier run (E4 alerts if it fails). Which actions are logged comes with each feature.
-- E1: `SoftwareSigner` and `SoftwarePermuter` are swapped for HSM and enclave backends once chosen.
+- E1: the vault is software. An HSM or enclave backend replaces it once chosen; keys still sit in process memory until then.
 - A6: offline pack v2.
