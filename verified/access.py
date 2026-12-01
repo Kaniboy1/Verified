@@ -31,6 +31,10 @@ PERMISSIONS: Dict[str, FrozenSet[Role]] = {
     "account.suspend": frozenset({Role.ADMIN}),
     "account.change_own_pin": frozenset(Role),
     "audit.read": frozenset({Role.ADMIN, Role.REGULATOR}),
+    # Key changes need two different people to approve (ticket E1). Which role
+    # holds this is tied to the open decision on the root key holder.
+    "key.request": frozenset({Role.ADMIN}),
+    "key.approve": frozenset({Role.ADMIN}),
     "party.approve": frozenset({Role.REGULATOR}),
     "case.view": frozenset({Role.REGULATOR}),
     "case.update": frozenset({Role.REGULATOR}),
