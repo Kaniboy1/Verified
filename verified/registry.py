@@ -20,8 +20,14 @@ from .codes import (
     parse_code,
     verify_signature,
 )
-from .interfaces import Signer
+from .interfaces import Hasher, Signer
 from .serials import SerialIssuer
+from .shortcode import (
+    InvalidShortCode,
+    format_short_code,
+    new_short_code,
+    parse_short_code,
+)
 
 
 class State(Enum):
@@ -84,9 +90,13 @@ class CheckResult:
 
 
 class Registry:
-    def __init__(self, serials: SerialIssuer, signer: Signer, key_id: str):
+    def __init__(self, serials: SerialIssuer, signer: Signer, key_id: str,
+                 hasher: Optional[Hasher] = None):
         if not signer.has_key(key_id):
             raise ValueError("signer has no key for the current key ID")
+        self._hasher = hasher
+        self._short: Dict[str, str] = {}  # keyed hash of a short code -> serial
+        self._short_blocks: Set[str] = set()
         self._serials = serials
         self._signer = signer
         self._key_id = key_id
@@ -134,6 +144,51 @@ class Registry:
         """The full codes in a block: what is sent, encrypted, to the line."""
         with self._lock:
             return [self._codes[s].full_code for s in self._blocks[block_id].serials]
+
+    def issue_short_codes(self, block_id: str) -> List[str]:
+        """One short code per unit in a block, in block order, as printed
+        (four groups of four). Only the keyed hashes are kept, so this is the
+        one time the plain codes exist: it can be called once per block, and
+        only before the batch is released. Which products get short codes
+        (medicines and baby formula) is the caller's decision."""
+        if self._hasher is None:
+            raise RegistryError("short codes are not enabled")
+        with self._lock:
+            block = self._blocks.get(block_id)
+            if block is None:
+                raise RegistryError("unknown block")
+            if self._batches[(block.gtin, block.batch)].released:
+                raise RegistryError("batch already released")
+            if block_id in self._short_blocks:
+                raise RegistryError("short codes already issued for this block")
+            out = []
+            for serial in block.serials:
+                while True:
+                    digits = new_short_code()
+                    key = self._hasher.hash_short_code(digits)
+                    if key not in self._short:
+                        break
+                self._short[key] = serial
+                out.append(format_short_code(digits))
+            self._short_blocks.add(block_id)
+            return out
+
+    def check_by_short_code(self, text: str) -> CheckResult:
+        """Consumer check by short code. Not signed: lookup by keyed hash. A
+        bad check digit is refused before the registry is read."""
+        if self._hasher is None:
+            raise RegistryError("short codes are not enabled")
+        try:
+            digits = parse_short_code(text)
+        except InvalidShortCode:
+            return CheckResult(Outcome.NOT_FOUND)
+        with self._lock:
+            self.lookups += 1
+            serial = self._short.get(self._hasher.hash_short_code(digits))
+            rec = self._codes.get(serial) if serial else None
+        if rec is None:
+            return CheckResult(Outcome.NOT_FOUND)
+        return self._result_for(rec, rec.full_code)
 
     def report_applied(
         self, block_id: str, applied: Iterable[str], spoiled: Iterable[str]

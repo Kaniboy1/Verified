@@ -5,13 +5,13 @@ selling a code, are conditional updates, so two sellers cannot both win.
 """
 
 import threading
-from typing import Iterable, List
+from typing import Iterable, List, Optional
 
 import psycopg
 
 from . import crockford
 from .codes import InvalidCode, build_code, normalize_batch, parse_code, verify_signature
-from .interfaces import Signer
+from .interfaces import Hasher, Signer
 from .registry import (
     BatchHeld,
     CheckResult,
@@ -20,6 +20,12 @@ from .registry import (
     State,
 )
 from .serials import SerialIssuer
+from .shortcode import (
+    InvalidShortCode,
+    format_short_code,
+    new_short_code,
+    parse_short_code,
+)
 
 
 class PgBlock:
@@ -41,9 +47,11 @@ def _full_code(serial_num: int, key_id: str, signature: str) -> str:
 
 
 class PgRegistry:
-    def __init__(self, dsn: str, serials: SerialIssuer, signer: Signer, key_id: str):
+    def __init__(self, dsn: str, serials: SerialIssuer, signer: Signer, key_id: str,
+                 hasher: Optional[Hasher] = None):
         if not signer.has_key(key_id):
             raise ValueError("signer has no key for the current key ID")
+        self._hasher = hasher
         self._dsn = dsn
         self._serials = serials
         self._signer = signer
@@ -109,6 +117,72 @@ class PgRegistry:
                 (block_id,),
             ).fetchall()
         return [_full_code(*r) for r in rows]
+
+    def issue_short_codes(self, block_id: str) -> List[str]:
+        """One short code per unit in a block, in block order, as printed.
+        Only keyed hashes are stored, so this is the one time the plain codes
+        exist: once per block, and only before the batch is released."""
+        if self._hasher is None:
+            raise RegistryError("short codes are not enabled")
+        with self._connect() as conn:
+            block = conn.execute(
+                "SELECT gtin, batch_id FROM blocks WHERE block_id=%s", (block_id,)
+            ).fetchone()
+            if block is None:
+                raise RegistryError("unknown block")
+            state = conn.execute(
+                "SELECT release_state FROM batches WHERE gtin=%s AND batch_id=%s FOR UPDATE",
+                block,
+            ).fetchone()[0]
+            if state != "draft":
+                raise RegistryError("batch already released")
+            serials = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT serial_num FROM codes WHERE block_id=%s ORDER BY seq", (block_id,)
+                )
+            ]
+            already = conn.execute(
+                "SELECT 1 FROM short_codes WHERE serial_num = ANY(%s) LIMIT 1", (serials,)
+            ).fetchone()
+            if already:
+                raise RegistryError("short codes already issued for this block")
+            out = []
+            for serial in serials:
+                while True:
+                    digits = new_short_code()
+                    inserted = conn.execute(
+                        "INSERT INTO short_codes (code_hash, serial_num) VALUES (%s,%s)"
+                        " ON CONFLICT DO NOTHING RETURNING 1",
+                        (self._hasher.hash_short_code(digits), serial),
+                    ).fetchone()
+                    if inserted:
+                        break
+                out.append(format_short_code(digits))
+            return out
+
+    def check_by_short_code(self, text: str) -> CheckResult:
+        """Consumer check by short code: lookup by keyed hash, unsigned. A bad
+        check digit is refused before the database is read."""
+        if self._hasher is None:
+            raise RegistryError("short codes are not enabled")
+        try:
+            digits = parse_short_code(text)
+        except InvalidShortCode:
+            return CheckResult(Outcome.NOT_FOUND)
+        self._count_lookup()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT c.serial_num, c.key_id, c.signature, c.state"
+                " FROM short_codes s JOIN codes c ON c.serial_num = s.serial_num"
+                " WHERE s.code_hash=%s",
+                (self._hasher.hash_short_code(digits),),
+            ).fetchone()
+        if row is None:
+            return CheckResult(Outcome.NOT_FOUND)
+        serial_num, key_id, signature, state = row
+        full = _full_code(serial_num, key_id, signature)
+        return self._result_for(full, state, full)
 
     def report_applied(self, block_id: str, applied: Iterable[str], spoiled: Iterable[str]) -> bool:
         """True if applied plus spoiled equals the block. A gap holds the batch."""

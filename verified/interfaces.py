@@ -21,6 +21,8 @@ MAX_COUNTER = (1 << COUNTER_BITS) - 1
 SIGNATURE_BYTES = 5  # 40 bits, 8 characters
 UNIT_DOMAIN_TAG = b"VERIFIED-UNIT-V1"
 PERMUTATION_TWEAK = b"verified-serial-v1"
+SHORT_CODE_DOMAIN_TAG = b"VERIFIED-SHORT-CODE-V1"
+MIN_HASH_KEY_BYTES = 16
 
 
 class Signer(Protocol):
@@ -51,6 +53,26 @@ class SoftwareSigner:
 
     def sign(self, key_id: str, message: bytes) -> bytes:
         return hmac.new(self._keys[key_id], message, hashlib.sha256).digest()
+
+
+class Hasher(Protocol):
+    def hash_short_code(self, digits: str) -> str:
+        """A keyed hash of a short code's 16 digits, as hex text."""
+
+
+class SoftwareHasher:
+    """HMAC-SHA256 under one key, held in memory. A vault replaces it later
+    (ticket D3 and E1); the keyed-hash service gets one versioned key per data
+    type."""
+
+    def __init__(self, key: bytes):
+        if len(key) < MIN_HASH_KEY_BYTES:
+            raise ValueError("hash key must be at least 16 bytes")
+        self._key = key
+
+    def hash_short_code(self, digits: str) -> str:
+        message = SHORT_CODE_DOMAIN_TAG + b"|" + digits.encode("ascii")
+        return hmac.new(self._key, message, hashlib.sha256).hexdigest()
 
 
 def _to_numerals(value: int):

@@ -6,7 +6,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-from verified.interfaces import SoftwarePermuter, SoftwareSigner  # noqa: E402
+from verified.interfaces import SoftwareHasher, SoftwarePermuter, SoftwareSigner  # noqa: E402
 from verified.db import PgCounter, apply_migrations  # noqa: E402
 from verified.pg_registry import PgRegistry  # noqa: E402
 from verified.registry import Registry  # noqa: E402
@@ -37,6 +37,11 @@ def signer():
 @pytest.fixture
 def permuter():
     return SoftwarePermuter(PERM_KEY)
+
+
+@pytest.fixture
+def hasher():
+    return SoftwareHasher(b"h" * 32)
 
 
 @pytest.fixture(scope="session")
@@ -76,9 +81,9 @@ def pg_clean(pg_dsn):
 
 
 @pytest.fixture(params=["memory", "postgres"])
-def registry(request, signer, permuter):
+def registry(request, signer, permuter, hasher):
     """Every registry test runs on both backends."""
     if request.param == "memory":
-        return Registry(SerialIssuer(permuter), signer, key_id="0")
+        return Registry(SerialIssuer(permuter), signer, key_id="0", hasher=hasher)
     dsn = request.getfixturevalue("pg_clean")
-    return PgRegistry(dsn, SerialIssuer(permuter, PgCounter(dsn)), signer, key_id="0")
+    return PgRegistry(dsn, SerialIssuer(permuter, PgCounter(dsn)), signer, key_id="0", hasher=hasher)
