@@ -123,8 +123,10 @@ def test_offline_pack_holds_at_most_500_units(conn):
 
 
 def test_migrations_are_recorded_and_not_reapplied(pg_dsn):
-    from verified.db import apply_migrations
+    from verified.db import SQL_DIR, apply_migrations
 
     assert apply_migrations(pg_dsn) == []
+    expected = sorted(p.stem for p in SQL_DIR.glob("*.sql"))
     with psycopg.connect(pg_dsn) as c:
-        assert c.execute("SELECT version FROM schema_migrations").fetchall() == [("001_schema",)]
+        recorded = [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")]
+    assert recorded == expected

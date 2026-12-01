@@ -16,12 +16,18 @@ Choices made while building tickets A1 to A5. Each is a proposal for the product
 | D-10 | `mark_sold` now requires all 20 characters of the code to match, not only the serial. | A code is found only when all 20 characters match. | A5 |
 | D-11 | Audit entries are chained with HMAC-SHA256 under an audit key, over the previous hash, time, actor, action and object, as length-prefixed fields. | A plain hash chain can be rebuilt by anyone who can write to the database. With a key, only the key holder can. The key belongs with the other keys (E1) and should be kept apart from the database credentials. | D2 |
 | D-12 | The newest entry's id and hash (`head()`) is saved outside the database on a schedule, and `verify(expected_head=...)` checks against it. | A chain that is cut off at the end still verifies on its own. The saved head is what shows a missing tail. Who receives the copy (second site, regulator) is open. | D2 |
+| D-13 | Eight roles: admin, regulator, maker, importer, distributor, retailer, vendor, venue. Each permission names the roles that hold it (`access.py`). | A starting set for Sprint 2's registration. Written without re-reading the specification's user roles, so check the names and the permission list against it. | D1 |
+| D-14 | PINs are 4 to 8 digits, and refuse one repeated digit and runs such as 1234 or 9876. | Short PINs are the weak point, so the obvious ones are refused. The length range is a proposal. | D1 |
+| D-15 | A PIN is stored as scrypt over a keyed digest (HMAC with a pepper). The pepper is held with the other keys, not in the database. | A 4-digit PIN has only 10,000 values, so a stolen database could be cracked in seconds without the pepper. | D1 |
+| D-16 | Five wrong tries lock an account for 15 minutes. Wrong PIN, unknown login, locked and suspended all show the same message. | Matches the carton seal rule. The same message stops a caller finding out which logins exist. The reason goes to the audit log only. | D1 |
+| D-17 | PINs live on `accounts`, not `parties`. The `pin_hash` column on `parties` is dropped. | A company can have several staff, each with their own PIN. | D1 |
 
 ## Left to later tickets
 
 - B3: send checks to a read replica. B4: flags matched on seller ID (the table and its unique key exist).
 - D3: the keyed hasher in `seal.py` is an interim version.
 - C2: seal attempt counters move to Redis.
+- D1: sign-in by phone or one-time code for the public apps, and PIN reset by an admin, come with registration in Sprint 2. Rate limits per IP are C2.
 - D2: schedule the head copy and the verifier run (E4 alerts if it fails). Which actions are logged comes with each feature.
 - E1: `SoftwareSigner` and `SoftwarePermuter` are swapped for HSM and enclave backends once chosen.
 - A6: offline pack v2.
