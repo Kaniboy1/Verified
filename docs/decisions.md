@@ -1,0 +1,24 @@
+# Decision log (Sprint 1, code core)
+
+Choices made while building tickets A1 to A5. Each is a proposal for the product lead to confirm.
+
+| ID | Decision | Why | Ticket |
+| --- | --- | --- | --- |
+| D-1 | The 55-bit serial is 2 epoch bits and a 53-bit counter, scrambled together with FF1 (radix 32, 11 characters). | The architecture says the counter space is split by key epoch if the permutation key ever changes. 53 bits is about 9 quadrillion codes per epoch against about 35 bits (30 billion) needed per year. | A1 |
+| D-2 | Batch IDs are stored and printed in upper case: 1 to 20 characters from A-Z, 0-9 and hyphen. | The Digital Link is printed upper case for the QR's compact mode, and the signature covers the batch, so the form must be canonical. GS1 AI 10 allows 20 characters. | A2, A3 |
+| D-3 | Signature input is length-prefixed fields: domain tag, serial, GTIN, batch. | Stops two different field splits producing the same bytes. | A2 |
+| D-4 | A coding-run report must account for every code in the block: applied plus spoiled equals the block. Codes never printed are reported as spoiled (destroyed). | Matches "applied and spoiled codes do not add up to the block: batch held" in the architecture. Needs confirming with makers. | A5 |
+| D-5 | GTIN must be 14 digits with a valid GS1 check digit. | AI 01 in the Digital Link path is 14 digits. | A3 |
+| D-6 | Codes are range-partitioned into 256 partitions on the top 8 bits of the 55-bit serial. The primary key is the numeric serial. | Serials are scrambled, so partitions fill evenly. Range partitions can later be spread across shards. A unique key on a partitioned table must include the partition key, so the numeric serial is the key. | B1 |
+| D-7 | `batches` has no foreign key to `products` yet. | Product approval and the Greenbook check are Sprint 3. | B1 |
+| D-8 | The serial counter is one PostgreSQL sequence with a 53-bit maximum. A change of epoch needs a new sequence and a new issuer epoch. | Matches D-1. | B1 |
+| D-9 | Each registry call is one short transaction. Selling a code is a conditional update (`state='live'`), so two sellers cannot both win. | Sale ingestion in Sprint 4 builds on this. | B2 |
+| D-10 | `mark_sold` now requires all 20 characters of the code to match, not only the serial. | A code is found only when all 20 characters match. | A5 |
+
+## Left to later tickets
+
+- B3: send checks to a read replica. B4: flags matched on seller ID (the table and its unique key exist).
+- D3: the keyed hasher in `seal.py` is an interim version.
+- C2: seal attempt counters move to Redis.
+- E1: `SoftwareSigner` and `SoftwarePermuter` are swapped for HSM and enclave backends once chosen.
+- A6: offline pack v2.

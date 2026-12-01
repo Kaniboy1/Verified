@@ -1,0 +1,4 @@
+cryptography>=42
+flask>=3
+pytest>=8
+psycopg[binary]>=3.2
