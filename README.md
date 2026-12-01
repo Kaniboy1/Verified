@@ -1,6 +1,6 @@
 # Verified: code core
 
-Sprint 1 build of tickets A1 to A5 from the Sprint 1 plan.
+Sprint 1 build of tickets A1 to A5, B1, B2 and D2 from the Sprint 1 plan.
 
 | Ticket | What | File |
 | --- | --- | --- |
@@ -11,6 +11,7 @@ Sprint 1 build of tickets A1 to A5 from the Sprint 1 plan.
 | A5 | Code states; live only after release and applied report | `registry.py` |
 | B1 | PostgreSQL schema, 256 partitions on the scrambled serial | `sql/001_schema.sql`, `db.py` |
 | B2 | PostgreSQL registry with the same methods as the in-memory one | `pg_registry.py` |
+| D2 | Hash-chained audit log with a verifier | `audit.py` |
 
 The HSM and FF1 placement are still open, so keys sit behind the `Signer` and
 `Permuter` interfaces in `interfaces.py`. The in-memory implementations are for
