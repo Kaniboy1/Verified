@@ -1,0 +1,264 @@
+"""PostgreSQL registry (ticket B2): the same methods as the in-memory Registry.
+
+One short transaction per call. State changes that must not race, such as
+selling a code, are conditional updates, so two sellers cannot both win.
+"""
+
+import threading
+from typing import Iterable, List
+
+import psycopg
+
+from . import crockford
+from .codes import InvalidCode, build_code, normalize_batch, parse_code, verify_signature
+from .interfaces import Signer
+from .registry import (
+    BatchHeld,
+    CheckResult,
+    Outcome,
+    RegistryError,
+    State,
+)
+from .serials import SerialIssuer
+
+
+class PgBlock:
+    """Mirror of registry.Block, with the fields callers use."""
+
+    def __init__(self, block_id: str, gtin: str, batch: str, quantity: int):
+        self.block_id = block_id
+        self.gtin = gtin
+        self.batch = batch
+        self.quantity = quantity
+
+
+def _serial_num(serial: str) -> int:
+    return crockford.decode_int(serial)
+
+
+def _full_code(serial_num: int, key_id: str, signature: str) -> str:
+    return crockford.encode_int(serial_num, 11) + key_id + signature
+
+
+class PgRegistry:
+    def __init__(self, dsn: str, serials: SerialIssuer, signer: Signer, key_id: str):
+        if not signer.has_key(key_id):
+            raise ValueError("signer has no key for the current key ID")
+        self._dsn = dsn
+        self._serials = serials
+        self._signer = signer
+        self._key_id = key_id
+        self._lookups = 0
+        self._count_lock = threading.Lock()
+
+    @property
+    def lookups(self) -> int:
+        return self._lookups
+
+    def _connect(self):
+        return psycopg.connect(self._dsn)
+
+    def _count_lookup(self):
+        with self._count_lock:
+            self._lookups += 1
+
+    # --- coding run -------------------------------------------------------
+
+    def register_batch(self, gtin: str, batch: str) -> None:
+        batch = normalize_batch(batch)
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO batches (gtin, batch_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                (gtin, batch),
+            )
+
+    def issue_block(self, gtin: str, batch: str, quantity: int) -> PgBlock:
+        batch = normalize_batch(batch)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT release_state FROM batches WHERE gtin=%s AND batch_id=%s FOR UPDATE",
+                (gtin, batch),
+            ).fetchone()
+            if row is None:
+                raise RegistryError("register the batch before ordering codes")
+            if row[0] != "draft":
+                raise RegistryError("batch already released")
+            n = conn.execute("SELECT nextval('block_id_seq')").fetchone()[0]
+            block_id = f"B{n:06d}"
+            conn.execute(
+                "INSERT INTO blocks (block_id, gtin, batch_id, quantity) VALUES (%s,%s,%s,%s)",
+                (block_id, gtin, batch, quantity),
+            )
+            rows = []
+            for seq in range(quantity):
+                serial = self._serials.next_serial()
+                code = build_code(serial, self._key_id, gtin, batch, self._signer)
+                rows.append((_serial_num(serial), self._key_id, code[12:], gtin, batch, block_id, seq))
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO codes (serial_num, key_id, signature, gtin, batch_id, block_id, seq)"
+                    " VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                    rows,
+                )
+        return PgBlock(block_id, gtin, batch, quantity)
+
+    def block_codes(self, block_id: str) -> List[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT serial_num, key_id, signature FROM codes WHERE block_id=%s ORDER BY seq",
+                (block_id,),
+            ).fetchall()
+        return [_full_code(*r) for r in rows]
+
+    def report_applied(self, block_id: str, applied: Iterable[str], spoiled: Iterable[str]) -> bool:
+        """True if applied plus spoiled equals the block. A gap holds the batch."""
+        with self._connect() as conn:
+            block = conn.execute(
+                "SELECT gtin, batch_id FROM blocks WHERE block_id=%s", (block_id,)
+            ).fetchone()
+            if block is None:
+                raise RegistryError("unknown block")
+            state = conn.execute(
+                "SELECT release_state FROM batches WHERE gtin=%s AND batch_id=%s FOR UPDATE",
+                block,
+            ).fetchone()[0]
+            if state != "draft":
+                raise RegistryError("batch already released; late reports are refused")
+            in_block = {
+                r[0]: _full_code(*r)
+                for r in conn.execute(
+                    "SELECT serial_num, key_id, signature FROM codes WHERE block_id=%s", (block_id,)
+                )
+            }
+            applied_set = self._members(in_block, applied)
+            spoiled_set = self._members(in_block, spoiled)
+            if applied_set & spoiled_set:
+                raise RegistryError("a code cannot be both applied and spoiled")
+            if applied_set:
+                conn.execute(
+                    "UPDATE codes SET state='applied' WHERE serial_num = ANY(%s)", (sorted(applied_set),)
+                )
+            if spoiled_set:
+                conn.execute(
+                    "UPDATE codes SET state='voided' WHERE serial_num = ANY(%s)", (sorted(spoiled_set),)
+                )
+            reconciled = (applied_set | spoiled_set) == set(in_block)
+            conn.execute(
+                "UPDATE blocks SET reported=true, reconciled=%s WHERE block_id=%s",
+                (reconciled, block_id),
+            )
+            conn.execute(
+                "INSERT INTO line_reports (block_id, applied_count, spoiled_count) VALUES (%s,%s,%s)",
+                (block_id, len(applied_set), len(spoiled_set)),
+            )
+            return reconciled
+
+    @staticmethod
+    def _members(in_block, codes) -> set:
+        found = set()
+        for code in codes:
+            parsed = parse_code(code)
+            num = _serial_num(parsed.serial)
+            if in_block.get(num) != parsed.text:
+                raise RegistryError("report names a code that is not in this block")
+            found.add(num)
+        return found
+
+    def release_batch(self, gtin: str, batch: str) -> None:
+        batch = normalize_batch(batch)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT release_state FROM batches WHERE gtin=%s AND batch_id=%s FOR UPDATE",
+                (gtin, batch),
+            ).fetchone()
+            if row is None:
+                raise RegistryError("unknown batch")
+            if row[0] == "released":
+                return
+            bad = conn.execute(
+                "SELECT block_id FROM blocks WHERE gtin=%s AND batch_id=%s AND NOT reconciled LIMIT 1",
+                (gtin, batch),
+            ).fetchone()
+            if bad:
+                raise BatchHeld(f"block {bad[0]} does not reconcile; batch held")
+            conn.execute(
+                "UPDATE codes SET state = CASE WHEN state='applied' THEN 'live' ELSE 'voided' END"
+                " WHERE gtin=%s AND batch_id=%s",
+                (gtin, batch),
+            )
+            conn.execute(
+                "UPDATE batches SET release_state='released', released_at=now()"
+                " WHERE gtin=%s AND batch_id=%s",
+                (gtin, batch),
+            )
+
+    def mark_sold(self, code: str) -> None:
+        """Live to sold, as one conditional update: two sellers cannot both win."""
+        parsed = parse_code(code)
+        with self._connect() as conn:
+            updated = conn.execute(
+                "UPDATE codes SET state='sold', sold_at=now()"
+                " WHERE serial_num=%s AND key_id=%s AND signature=%s AND state='live' RETURNING 1",
+                (_serial_num(parsed.serial), parsed.key_id, parsed.signature),
+            ).fetchone()
+        if updated is None:
+            raise RegistryError("only a live code can be sold")
+
+    # --- checks -----------------------------------------------------------
+
+    def has_serial(self, serial: str) -> bool:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT 1 FROM codes WHERE serial_num=%s", (_serial_num(serial),)
+            ).fetchone() is not None
+
+    def check(self, code: str, gtin: str, batch: str) -> CheckResult:
+        """Signature first; the registry is read only if it passes."""
+        if not verify_signature(code, gtin, batch, self._signer):
+            return CheckResult(Outcome.NOT_FOUND)
+        return self._lookup(code, gtin, normalize_batch(batch))
+
+    def check_by_code(self, code: str) -> CheckResult:
+        try:
+            parsed = parse_code(code)
+        except InvalidCode:
+            return CheckResult(Outcome.NOT_FOUND)
+        rec = self._fetch(parsed.serial)
+        if rec is None:
+            return CheckResult(Outcome.NOT_FOUND)
+        gtin, batch, full, state = rec
+        if not verify_signature(code, gtin, batch, self._signer):
+            return CheckResult(Outcome.NOT_FOUND)
+        return self._result_for(full, state, parsed.text)
+
+    def _fetch(self, serial: str):
+        self._count_lookup()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT gtin, batch_id, key_id, signature, state FROM codes WHERE serial_num=%s",
+                (_serial_num(serial),),
+            ).fetchone()
+        if row is None:
+            return None
+        gtin, batch, key_id, signature, state = row
+        return gtin, batch, serial + key_id + signature, state
+
+    def _lookup(self, code: str, gtin: str, batch: str) -> CheckResult:
+        parsed = parse_code(code)
+        rec = self._fetch(parsed.serial)
+        if rec is None or rec[0] != gtin or rec[1] != batch:
+            return CheckResult(Outcome.NOT_FOUND)
+        return self._result_for(rec[2], rec[3], parsed.text)
+
+    @staticmethod
+    def _result_for(full: str, state: str, presented: str) -> CheckResult:
+        if presented != full:
+            return CheckResult(Outcome.NOT_FOUND)
+        st = State(state)
+        if st in (State.ISSUED, State.APPLIED):
+            return CheckResult(Outcome.NOT_RELEASED, st)
+        if st is State.VOIDED:
+            return CheckResult(Outcome.NEVER_APPLIED, st)
+        if st is State.SOLD:
+            return CheckResult(Outcome.SOLD, st)
+        return CheckResult(Outcome.LIVE, st)

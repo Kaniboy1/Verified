@@ -1,0 +1,249 @@
+"""Code states and the coding run (A5), with an in-memory registry.
+
+issued -> applied -> live -> sold, or voided. A code goes live only when its
+batch is released AND the line has reported it applied. Everything else in a
+block is voided at release, so a leaked block file is useless.
+
+The storage here is in memory. The PostgreSQL schema (ticket B1) replaces it
+behind the same methods.
+"""
+
+import threading
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Dict, Iterable, List, Optional, Set
+
+from .codes import (
+    InvalidCode,
+    build_code,
+    normalize_batch,
+    parse_code,
+    verify_signature,
+)
+from .interfaces import Signer
+from .serials import SerialIssuer
+
+
+class State(Enum):
+    ISSUED = "issued"
+    APPLIED = "applied"
+    LIVE = "live"
+    SOLD = "sold"
+    VOIDED = "voided"
+
+
+class Outcome(Enum):
+    NOT_FOUND = "not_found"
+    NOT_RELEASED = "not_released"  # issued or applied, batch not released
+    NEVER_APPLIED = "never_applied"  # voided: spoiled, or never put on a product
+    LIVE = "live"
+    SOLD = "sold"
+
+
+class RegistryError(Exception):
+    pass
+
+
+class BatchHeld(RegistryError):
+    """Applied and spoiled codes do not add up to the block."""
+
+
+@dataclass
+class CodeRecord:
+    serial: str
+    key_id: str
+    gtin: str
+    batch: str
+    block_id: str
+    state: State = State.ISSUED
+    full_code: str = ""
+
+
+@dataclass
+class Block:
+    block_id: str
+    gtin: str
+    batch: str
+    serials: List[str]
+    reported: bool = False
+    reconciled: bool = False
+
+
+@dataclass
+class Batch:
+    gtin: str
+    batch: str
+    released: bool = False
+    block_ids: List[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    outcome: Outcome
+    state: Optional[State] = None
+
+
+class Registry:
+    def __init__(self, serials: SerialIssuer, signer: Signer, key_id: str):
+        if not signer.has_key(key_id):
+            raise ValueError("signer has no key for the current key ID")
+        self._serials = serials
+        self._signer = signer
+        self._key_id = key_id
+        self._codes: Dict[str, CodeRecord] = {}
+        self._blocks: Dict[str, Block] = {}
+        self._batches: Dict[tuple, Batch] = {}
+        self._lock = threading.RLock()
+        self.lookups = 0  # counts registry reads; used to test "signature first"
+
+    # --- coding run -------------------------------------------------------
+
+    def register_batch(self, gtin: str, batch: str) -> None:
+        batch = normalize_batch(batch)
+        with self._lock:
+            self._batches.setdefault((gtin, batch), Batch(gtin=gtin, batch=batch))
+
+    def issue_block(self, gtin: str, batch: str, quantity: int) -> Block:
+        batch = normalize_batch(batch)
+        with self._lock:
+            record = self._batches.get((gtin, batch))
+            if record is None:
+                raise RegistryError("register the batch before ordering codes")
+            if record.released:
+                raise RegistryError("batch already released")
+            block_id = f"B{len(self._blocks) + 1:06d}"
+            serials = []
+            for _ in range(quantity):
+                serial = self._serials.next_serial()
+                code = build_code(serial, self._key_id, gtin, batch, self._signer)
+                self._codes[serial] = CodeRecord(
+                    serial=serial,
+                    key_id=self._key_id,
+                    gtin=gtin,
+                    batch=batch,
+                    block_id=block_id,
+                    full_code=code,
+                )
+                serials.append(serial)
+            block = Block(block_id=block_id, gtin=gtin, batch=batch, serials=serials)
+            self._blocks[block_id] = block
+            record.block_ids.append(block_id)
+            return block
+
+    def block_codes(self, block_id: str) -> List[str]:
+        """The full codes in a block: what is sent, encrypted, to the line."""
+        with self._lock:
+            return [self._codes[s].full_code for s in self._blocks[block_id].serials]
+
+    def report_applied(
+        self, block_id: str, applied: Iterable[str], spoiled: Iterable[str]
+    ) -> bool:
+        """Record the line's report. Returns True if it reconciles to the block.
+
+        Spoiled includes codes printed badly and codes never used, reported as
+        destroyed. A gap leaves the batch held.
+        """
+        with self._lock:
+            block = self._blocks.get(block_id)
+            if block is None:
+                raise RegistryError("unknown block")
+            batch = self._batches[(block.gtin, block.batch)]
+            if batch.released:
+                raise RegistryError("batch already released; late reports are refused")
+            applied_serials = self._serials_in_block(block, applied)
+            spoiled_serials = self._serials_in_block(block, spoiled)
+            if applied_serials & spoiled_serials:
+                raise RegistryError("a code cannot be both applied and spoiled")
+            for serial in applied_serials:
+                self._codes[serial].state = State.APPLIED
+            for serial in spoiled_serials:
+                self._codes[serial].state = State.VOIDED
+            block.reported = True
+            block.reconciled = (applied_serials | spoiled_serials) == set(block.serials)
+            return block.reconciled
+
+    def release_batch(self, gtin: str, batch: str) -> None:
+        batch = normalize_batch(batch)
+        with self._lock:
+            record = self._batches.get((gtin, batch))
+            if record is None:
+                raise RegistryError("unknown batch")
+            if record.released:
+                return
+            for block_id in record.block_ids:
+                if not self._blocks[block_id].reconciled:
+                    raise BatchHeld(f"block {block_id} does not reconcile; batch held")
+            for block_id in record.block_ids:
+                for serial in self._blocks[block_id].serials:
+                    rec = self._codes[serial]
+                    rec.state = State.LIVE if rec.state is State.APPLIED else State.VOIDED
+            record.released = True
+
+    def mark_sold(self, code: str) -> None:
+        """Live to sold only. The full sale flow is Sprint 4."""
+        parsed = parse_code(code)
+        with self._lock:
+            rec = self._codes.get(parsed.serial)
+            if rec is None or rec.full_code != parsed.text or rec.state is not State.LIVE:
+                raise RegistryError("only a live code can be sold")
+            rec.state = State.SOLD
+
+    def has_serial(self, serial: str) -> bool:
+        with self._lock:
+            return serial in self._codes
+
+    # --- checks -----------------------------------------------------------
+
+    def check(self, code: str, gtin: str, batch: str) -> CheckResult:
+        """Digital Link check. The signature is checked before any lookup."""
+        if not verify_signature(code, gtin, batch, self._signer):
+            return CheckResult(Outcome.NOT_FOUND)
+        return self._lookup(code, gtin, normalize_batch(batch))
+
+    def check_by_code(self, code: str) -> CheckResult:
+        """Fallback link: registry lookup first, then the signature using the
+        GTIN and batch the registry holds for that serial."""
+        try:
+            parsed = parse_code(code)
+        except InvalidCode:
+            return CheckResult(Outcome.NOT_FOUND)
+        with self._lock:
+            self.lookups += 1
+            rec = self._codes.get(parsed.serial)
+        if rec is None:
+            return CheckResult(Outcome.NOT_FOUND)
+        if not verify_signature(code, rec.gtin, rec.batch, self._signer):
+            return CheckResult(Outcome.NOT_FOUND)
+        return self._result_for(rec, code)
+
+    def _lookup(self, code: str, gtin: str, batch: str) -> CheckResult:
+        parsed = parse_code(code)
+        with self._lock:
+            self.lookups += 1
+            rec = self._codes.get(parsed.serial)
+        if rec is None or rec.gtin != gtin or rec.batch != batch:
+            return CheckResult(Outcome.NOT_FOUND)
+        return self._result_for(rec, code)
+
+    def _result_for(self, rec: CodeRecord, code: str) -> CheckResult:
+        # A code is found only when all 20 characters match the record.
+        if parse_code(code).text != rec.full_code:
+            return CheckResult(Outcome.NOT_FOUND)
+        if rec.state in (State.ISSUED, State.APPLIED):
+            return CheckResult(Outcome.NOT_RELEASED, rec.state)
+        if rec.state is State.VOIDED:
+            return CheckResult(Outcome.NEVER_APPLIED, rec.state)
+        if rec.state is State.SOLD:
+            return CheckResult(Outcome.SOLD, rec.state)
+        return CheckResult(Outcome.LIVE, rec.state)
+
+    def _serials_in_block(self, block: Block, codes: Iterable[str]) -> Set[str]:
+        in_block = set(block.serials)
+        found: Set[str] = set()
+        for code in codes:
+            parsed = parse_code(code)
+            rec = self._codes.get(parsed.serial)
+            if parsed.serial not in in_block or rec is None or rec.full_code != parsed.text:
+                raise RegistryError("report names a code that is not in this block")
+            found.add(parsed.serial)
+        return found
