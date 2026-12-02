@@ -1,12 +1,12 @@
 """Carton seal codes: 10 digits, stored as a keyed hash, with an attempt limit
 per account per carton."""
 
-import hashlib
-import hmac
 import secrets
 import threading
 from enum import Enum
 from typing import Dict, Set, Tuple
+
+from .hashing import KeyedHashService
 
 SEAL_DIGITS = 10
 MAX_WRONG_TRIES = 5
@@ -16,25 +16,7 @@ def generate_seal_code() -> str:
     return "".join(secrets.choice("0123456789") for _ in range(SEAL_DIGITS))
 
 
-class KeyedHasher:
-    """Versioned keyed hash, one key set per data type. Interim for D3."""
-
-    def __init__(self, keys_by_type: Dict[str, Dict[int, bytes]], current: Dict[str, int]):
-        self._keys = keys_by_type
-        self._current = current
-
-    def hash(self, data_type: str, value: str) -> str:
-        version = self._current[data_type]
-        return f"v{version}:" + self._digest(data_type, version, value)
-
-    def verify(self, data_type: str, value: str, stored: str) -> bool:
-        version_text, _, digest = stored.partition(":")
-        version = int(version_text.lstrip("v"))
-        return hmac.compare_digest(self._digest(data_type, version, value), digest)
-
-    def _digest(self, data_type: str, version: int, value: str) -> str:
-        key = self._keys[data_type][version]
-        return hmac.new(key, value.encode(), hashlib.sha256).hexdigest()
+KeyedHasher = KeyedHashService  # the keyed hashing service (D3); old name kept
 
 
 class SealResult(Enum):
@@ -49,7 +31,7 @@ class SealGuard:
     In production the counters live in Redis; this is the in-memory version.
     """
 
-    def __init__(self, hasher: KeyedHasher):
+    def __init__(self, hasher: KeyedHashService):
         self._hasher = hasher
         self._wrong: Dict[Tuple[str, str], int] = {}
         self._locked: Set[Tuple[str, str]] = set()

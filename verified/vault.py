@@ -24,6 +24,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from . import crockford
+from .hashing import KeyedHashService
 from .interfaces import MIN_HASH_KEY_BYTES, SoftwareHasher, SoftwarePermuter, SoftwareSigner
 
 MAGIC = b"VVAULT1\n"
@@ -77,6 +78,7 @@ class SoftwareVault:
     permutation    the FF1 key. Never changed.
     short_code     version -> key for hashing short codes. Changed only with a
                    planned re-hash.
+    seal           version -> key for hashing carton seal codes (D3).
     audit          the audit chain key.
     pepper         the PIN pepper.
     """
@@ -92,7 +94,8 @@ class SoftwareVault:
     def create(cls, path: str, master_key: bytes, *, signing: Dict[str, bytes], current_signing: str,
                permutation: bytes, short_code: Optional[Dict[str, bytes]] = None,
                current_short_code: Optional[str] = None, audit: Optional[bytes] = None,
-               pepper: Optional[bytes] = None) -> "SoftwareVault":
+               pepper: Optional[bytes] = None, seal: Optional[Dict[str, bytes]] = None,
+               current_seal: Optional[str] = None) -> "SoftwareVault":
         if os.path.exists(path):
             raise VaultError("a vault file already exists there; refusing to overwrite it")
         if len(master_key) != MASTER_BYTES:
@@ -105,6 +108,9 @@ class SoftwareVault:
         short_code = short_code or {}
         if short_code and current_short_code not in short_code:
             raise VaultError("the current short-code key version is not among the keys")
+        seal = seal or {}
+        if seal and current_seal not in seal:
+            raise VaultError("the current seal-code key version is not among the keys")
         data = {
             "format": 1,
             "signing": {k: v.hex() for k, v in signing.items()},
@@ -113,6 +119,8 @@ class SoftwareVault:
             "permutation": permutation.hex(),
             "short_code": {k: v.hex() for k, v in short_code.items()},
             "current_short_code": current_short_code,
+            "seal": {k: v.hex() for k, v in seal.items()},
+            "current_seal": current_seal,
             "audit": audit.hex() if audit else None,
             "pepper": pepper.hex() if pepper else None,
         }
@@ -163,6 +171,16 @@ class SoftwareVault:
         if not version:
             return None
         return SoftwareHasher(bytes.fromhex(self._data["short_code"][version]))
+
+    def hash_service(self) -> KeyedHashService:
+        """The keyed hashing service (D3): one versioned key per data type."""
+        keys, current = {}, {}
+        for data_type, field in (("short_code", "short_code"), ("seal", "seal")):
+            held = self._data.get(field) or {}
+            if held:
+                keys[data_type] = {int(v): bytes.fromhex(k) for v, k in held.items()}
+                current[data_type] = int(self._data["current_" + field])
+        return KeyedHashService(keys, current)
 
     def audit_key(self) -> Optional[bytes]:
         return bytes.fromhex(self._data["audit"]) if self._data.get("audit") else None

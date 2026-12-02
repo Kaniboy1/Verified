@@ -48,6 +48,7 @@ def cmd_init(_args) -> None:
         signing={"0": secrets.token_bytes(32)}, current_signing="0",
         permutation=secrets.token_bytes(16),
         short_code={"1": secrets.token_bytes(32)}, current_short_code="1",
+        seal={"1": secrets.token_bytes(32)}, current_seal="1",
         audit=secrets.token_bytes(32), pepper=secrets.token_bytes(32),
     )
     print("Vault created. Back up the master key file separately from the vault file.")
@@ -68,6 +69,7 @@ def cmd_import_env(_args) -> None:
         permutation=bytes.fromhex(os.environ["VERIFIED_FF1_KEY"]),
         short_code={"1": bytes.fromhex(short)} if short else None,
         current_short_code="1" if short else None,
+        seal={"1": secrets.token_bytes(32)}, current_seal="1",
         audit=secrets.token_bytes(32), pepper=secrets.token_bytes(32),
     )
     print("Vault created from the environment keys. Now remove them from the environment file.")
