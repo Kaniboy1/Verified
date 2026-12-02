@@ -1,0 +1,9 @@
+[Unit]
+Description=Verified baseline monitoring checks
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/verified/app
+EnvironmentFile=-/etc/verified-monitor.env
+ExecStart=/opt/verified/venv/bin/python -m verified.monitor

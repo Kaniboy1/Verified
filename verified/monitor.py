@@ -1,0 +1,181 @@
+"""Baseline monitoring (ticket E4): run from a timer every few minutes.
+
+Four checks: the service answers its health check, the disk is not nearly
+full, the nightly backup is recent, and the service log is not full of errors.
+A failing check sends one alert, repeats at most every REPEAT_HOURS while it
+keeps failing, and sends one "recovered" note when it clears. Alerts go to
+email when VERIFIED_ALERT_EMAIL and the SMTP settings are set, and are always
+appended to a log file so nothing is lost when mail is not set up yet.
+"""
+
+import json
+import os
+import shutil
+import smtplib
+import subprocess
+import sys
+import time
+import urllib.request
+from dataclasses import dataclass
+from email.message import EmailMessage
+from pathlib import Path
+from typing import Callable, List, Optional
+
+REPEAT_HOURS = 6
+DISK_MAX_PERCENT = 85
+BACKUP_MAX_HOURS = 26
+ERROR_WINDOW_MINUTES = 10
+ERROR_MAX = 20
+
+
+@dataclass
+class Result:
+    name: str
+    ok: bool
+    detail: str
+
+
+def check_health(urls, fetch: Optional[Callable[[str], int]] = None) -> Result:
+    fetch = fetch or _http_status
+    bad = []
+    for url in urls:
+        try:
+            status = fetch(url)
+        except Exception as exc:  # any failure to answer counts as down
+            bad.append(f"{url}: {type(exc).__name__}")
+            continue
+        if status != 200:
+            bad.append(f"{url}: HTTP {status}")
+    return Result("health", not bad, "; ".join(bad) or "all services answer")
+
+
+def _http_status(url: str) -> int:
+    with urllib.request.urlopen(url, timeout=5) as r:
+        return r.status
+
+
+def check_disk(path: str = "/", max_percent: int = DISK_MAX_PERCENT, usage=shutil.disk_usage) -> Result:
+    u = usage(path)
+    pct = round(100 * u.used / u.total)
+    return Result("disk", pct < max_percent, f"{pct}% used on {path} (limit {max_percent}%)")
+
+
+def check_backup(directory: str, max_hours: int = BACKUP_MAX_HOURS, now: Optional[float] = None) -> Result:
+    now = time.time() if now is None else now
+    files = [p for p in Path(directory).glob("*") if p.is_file()] if Path(directory).is_dir() else []
+    if not files:
+        return Result("backup", False, f"no backup files in {directory}")
+    newest = max(p.stat().st_mtime for p in files)
+    age = (now - newest) / 3600
+    return Result("backup", age <= max_hours, f"newest backup is {age:.1f} hours old (limit {max_hours})")
+
+
+def count_errors(lines) -> int:
+    return sum(1 for l in lines if "Traceback" in l or " ERROR" in l or "Error:" in l)
+
+
+def check_errors(units, minutes: int = ERROR_WINDOW_MINUTES, limit: int = ERROR_MAX, run=None) -> Result:
+    run = run or _journal
+    total = 0
+    for unit in units:
+        try:
+            total += count_errors(run(unit, minutes))
+        except Exception as exc:
+            return Result("errors", False, f"could not read the log for {unit}: {type(exc).__name__}")
+    return Result("errors", total <= limit, f"{total} error lines in the last {minutes} minutes (limit {limit})")
+
+
+def _journal(unit: str, minutes: int):
+    out = subprocess.run(
+        ["journalctl", "-u", unit, "--since", f"{minutes} minutes ago", "--no-pager", "-o", "cat"],
+        capture_output=True, text=True, timeout=20, check=True,
+    ).stdout
+    return out.splitlines()
+
+
+class Alerter:
+    """Email when configured, plus a log file always."""
+
+    def __init__(self, logfile: str, to: str = "", sender: str = "", host: str = "",
+                 port: int = 587, user: str = "", password: str = "", send=None):
+        self.logfile, self.to, self.sender = logfile, to, sender
+        self.host, self.port, self.user, self.password = host, port, user, password
+        self._send = send or self._smtp_send
+
+    @classmethod
+    def from_env(cls, env=os.environ):
+        return cls(
+            env.get("VERIFIED_ALERT_LOG", "/var/log/verified-alerts.log"),
+            env.get("VERIFIED_ALERT_EMAIL", ""), env.get("VERIFIED_ALERT_FROM", ""),
+            env.get("VERIFIED_SMTP_HOST", ""), int(env.get("VERIFIED_SMTP_PORT", "587")),
+            env.get("VERIFIED_SMTP_USER", ""), env.get("VERIFIED_SMTP_PASSWORD", ""),
+        )
+
+    @property
+    def email_ready(self) -> bool:
+        return bool(self.to and self.sender and self.host)
+
+    def alert(self, subject: str, body: str) -> None:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+        with open(self.logfile, "a") as f:
+            f.write(f"{stamp} UTC  {subject}  {body}\n")
+        if self.email_ready:
+            try:
+                self._send(subject, body)
+            except Exception as exc:
+                with open(self.logfile, "a") as f:
+                    f.write(f"{stamp} UTC  email failed: {type(exc).__name__}\n")
+
+    def _smtp_send(self, subject: str, body: str) -> None:
+        msg = EmailMessage()
+        msg["Subject"], msg["From"], msg["To"] = subject, self.sender, self.to
+        msg.set_content(body)
+        with smtplib.SMTP(self.host, self.port, timeout=20) as s:
+            s.starttls()
+            if self.user:
+                s.login(self.user, self.password)
+            s.send_message(msg)
+
+
+def run_checks(results: List[Result], alerter: Alerter, state_file: str,
+               now: Optional[float] = None, hostname: str = "verified") -> List[Result]:
+    """Alert on new failures, repeat slowly, and say when a check recovers."""
+    now = time.time() if now is None else now
+    try:
+        state = json.loads(Path(state_file).read_text())
+    except (OSError, ValueError):
+        state = {}
+    for r in results:
+        last = state.get(r.name)
+        if not r.ok:
+            if last is None or now - last >= REPEAT_HOURS * 3600:
+                alerter.alert(f"[{hostname}] PROBLEM: {r.name}", r.detail)
+                state[r.name] = now
+        elif last is not None:
+            alerter.alert(f"[{hostname}] recovered: {r.name}", r.detail)
+            del state[r.name]
+    tmp = state_file + ".tmp"
+    Path(tmp).write_text(json.dumps(state))
+    os.replace(tmp, state_file)
+    return results
+
+
+def main(env=os.environ) -> int:
+    urls = [u for u in env.get("VERIFIED_MONITOR_URLS", "http://127.0.0.1:8000/health,http://127.0.0.1:8001/health").split(",") if u]
+    units = [u for u in env.get("VERIFIED_MONITOR_UNITS", "verified-core,verified-check").split(",") if u]
+    results = [
+        check_health(urls),
+        check_disk(env.get("VERIFIED_MONITOR_DISK_PATH", "/")),
+        check_backup(env.get("VERIFIED_BACKUP_DIR", "/var/backups/verified")),
+        check_errors(units),
+    ]
+    alerter = Alerter.from_env(env)
+    run_checks(results, alerter, env.get("VERIFIED_MONITOR_STATE", "/var/lib/verified-monitor.json"),
+               hostname=env.get("VERIFIED_HOSTNAME", "staging"))
+    for r in results:
+        print(("OK   " if r.ok else "FAIL ") + f"{r.name}: {r.detail}")
+    return 0 if all(r.ok for r in results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
