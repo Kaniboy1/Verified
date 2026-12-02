@@ -2,6 +2,8 @@
 
 Four checks: the service answers its health check, the disk is not nearly
 full, the nightly backup is recent, and the service log is not full of errors.
+A fifth, the audit chain, runs when the database and audit key are configured
+(see auditwatch.py).
 A failing check sends one alert, repeats at most every REPEAT_HOURS while it
 keeps failing, and sends one "recovered" note when it clears. Alerts go to
 email when VERIFIED_ALERT_EMAIL and the SMTP settings are set, and are always
@@ -62,7 +64,10 @@ def check_disk(path: str = "/", max_percent: int = DISK_MAX_PERCENT, usage=shuti
 
 def check_backup(directory: str, max_hours: int = BACKUP_MAX_HOURS, now: Optional[float] = None) -> Result:
     now = time.time() if now is None else now
-    files = [p for p in Path(directory).glob("*") if p.is_file()] if Path(directory).is_dir() else []
+    try:
+        files = [p for p in Path(directory).glob("*") if p.is_file()] if Path(directory).is_dir() else []
+    except PermissionError:
+        return Result("backup", False, f"cannot read {directory}: give the service user read access")
     if not files:
         return Result("backup", False, f"no backup files in {directory}")
     newest = max(p.stat().st_mtime for p in files)
@@ -160,6 +165,24 @@ def run_checks(results: List[Result], alerter: Alerter, state_file: str,
     return results
 
 
+def _audit_result(env, alerter) -> Result:
+    """The audit chain check, when the database and audit key are configured."""
+    if not env.get("VERIFIED_DSN"):
+        return Result("audit", True, "skipped: VERIFIED_DSN not set")
+    try:
+        from .auditwatch import check_audit
+        from .keyloading import load_audit_key
+
+        key = load_audit_key()
+        if key is None:
+            return Result("audit", True, "skipped: no audit key configured")
+        return check_audit(env["VERIFIED_DSN"], key,
+                           env.get("VERIFIED_AUDIT_HEAD_FILE", "/var/lib/verified-audit-head.json"),
+                           alerter, hostname=env.get("VERIFIED_HOSTNAME", "staging"))
+    except Exception as exc:
+        return Result("audit", False, f"audit check could not run: {type(exc).__name__}")
+
+
 def main(env=os.environ) -> int:
     urls = [u for u in env.get("VERIFIED_MONITOR_URLS", "http://127.0.0.1:8000/health,http://127.0.0.1:8001/health").split(",") if u]
     units = [u for u in env.get("VERIFIED_MONITOR_UNITS", "verified-core,verified-check").split(",") if u]
@@ -170,6 +193,7 @@ def main(env=os.environ) -> int:
         check_errors(units),
     ]
     alerter = Alerter.from_env(env)
+    results.append(_audit_result(env, alerter))
     run_checks(results, alerter, env.get("VERIFIED_MONITOR_STATE", "/var/lib/verified-monitor.json"),
                hostname=env.get("VERIFIED_HOSTNAME", "staging"))
     for r in results:

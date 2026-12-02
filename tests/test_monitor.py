@@ -109,3 +109,22 @@ def test_corrupt_state_file_does_not_stop_checks(tmp_path):
     state.write_text("{not json")
     run_checks([Result("disk", False, "x")], c.alerter, str(state))
     assert "PROBLEM: disk" in open(c.log).read()
+
+
+def test_audit_check_is_skipped_without_configuration():
+    from verified.monitor import _audit_result
+
+    r = _audit_result({}, None)
+    assert r.ok and "skipped" in r.detail
+
+
+def test_unreadable_backup_folder_is_reported(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    def deny(self, pattern):
+        raise PermissionError()
+
+    monkeypatch.setattr(Path, "glob", deny)
+    (tmp_path / "x").write_text("1")
+    r = check_backup(str(tmp_path))
+    assert not r.ok and "cannot read" in r.detail

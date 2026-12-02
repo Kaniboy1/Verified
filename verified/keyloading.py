@@ -32,3 +32,15 @@ def load_keys():
     if os.environ.get("VERIFIED_VAULT_FILE"):
         return keys_from_vault()
     return keys_from_environment()
+
+
+def load_audit_key():
+    """The audit-log key from the vault, or VERIFIED_AUDIT_KEY (hex) without one; None if neither."""
+    if os.environ.get("VERIFIED_VAULT_FILE"):
+        from .vault import SoftwareVault
+
+        with open(os.environ["VERIFIED_VAULT_MASTER_FILE"]) as f:
+            master = bytes.fromhex(f.read().strip())
+        return SoftwareVault.open(os.environ["VERIFIED_VAULT_FILE"], master).audit_key()
+    hex_key = os.environ.get("VERIFIED_AUDIT_KEY", "")
+    return bytes.fromhex(hex_key) if hex_key else None
