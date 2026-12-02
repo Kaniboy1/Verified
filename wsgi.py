@@ -7,6 +7,8 @@ Settings come from environment variables (never from the repo):
   VERIFIED_SIGNING_KEYS key ID and hex key pairs, e.g. "0:ab12...,1:cd34..."
   VERIFIED_CURRENT_KEY  key ID used for new codes
   VERIFIED_FF1_KEY      hex AES key (16, 24 or 32 bytes) for serial scrambling
+  VERIFIED_REDIS_URL    optional; shared rate limits across workers (C2). Without it
+                        each worker counts in its own memory
   VERIFIED_SHORT_CODE_KEY  hex key (at least 16 bytes) for short-code hashing;
                         without it short codes are switched off
 Or, instead of the four key variables above (signing, current, FF1, short
@@ -23,6 +25,7 @@ from verified.app import create_app
 from verified.db import PgCounter, apply_migrations
 from verified.interfaces import SoftwareHasher, SoftwarePermuter, SoftwareSigner
 from verified.pg_registry import PgRegistry
+from verified.ratelimit import build_limiter
 from verified.serials import SerialIssuer
 
 
@@ -55,7 +58,8 @@ def build():
     apply_migrations(dsn)
     serials = SerialIssuer(permuter, PgCounter(dsn))
     registry = PgRegistry(dsn, serials, signer, current_key, hasher=hasher)
-    return create_app(registry, os.environ["VERIFIED_DOMAIN"], os.environ.get("VERIFIED_API_KEY", ""))
+    limiter = build_limiter(os.environ.get("VERIFIED_REDIS_URL"))
+    return create_app(registry, os.environ["VERIFIED_DOMAIN"], os.environ.get("VERIFIED_API_KEY", ""), limiter=limiter)
 
 
 app = build()
