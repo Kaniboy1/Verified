@@ -46,16 +46,16 @@ def _full_code(serial_num: int, key_id: str, signature: str) -> str:
     return crockford.encode_int(serial_num, 11) + key_id + signature
 
 
-class PgRegistry:
-    def __init__(self, dsn: str, serials: SerialIssuer, signer: Signer, key_id: str,
-                 hasher: Optional[Hasher] = None):
-        if not signer.has_key(key_id):
-            raise ValueError("signer has no key for the current key ID")
+class PgChecks:
+    """Everything a check needs and nothing else: it reads `codes` and
+    `short_codes` and never writes. The check service (ticket E3) runs on this
+    class alone, under a database role that can only read those two tables,
+    so a flaw in the public service cannot issue, release or sell a code."""
+
+    def __init__(self, dsn: str, signer: Signer, hasher: Optional[Hasher] = None):
         self._hasher = hasher
         self._dsn = dsn
-        self._serials = serials
         self._signer = signer
-        self._key_id = key_id
         self._lookups = 0
         self._count_lock = threading.Lock()
 
@@ -69,6 +69,92 @@ class PgRegistry:
     def _count_lookup(self):
         with self._count_lock:
             self._lookups += 1
+
+    # --- checks -----------------------------------------------------------
+
+    def check_by_short_code(self, text: str) -> CheckResult:
+        """Consumer check by short code: lookup by keyed hash, unsigned. A bad
+        check digit is refused before the database is read."""
+        if self._hasher is None:
+            raise RegistryError("short codes are not enabled")
+        try:
+            digits = parse_short_code(text)
+        except InvalidShortCode:
+            return CheckResult(Outcome.NOT_FOUND)
+        self._count_lookup()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT c.serial_num, c.key_id, c.signature, c.state"
+                " FROM short_codes s JOIN codes c ON c.serial_num = s.serial_num"
+                " WHERE s.code_hash=%s",
+                (self._hasher.hash_short_code(digits),),
+            ).fetchone()
+        if row is None:
+            return CheckResult(Outcome.NOT_FOUND)
+        serial_num, key_id, signature, state = row
+        full = _full_code(serial_num, key_id, signature)
+        return self._result_for(full, state, full)
+
+    def check(self, code: str, gtin: str, batch: str) -> CheckResult:
+        """Signature first; the registry is read only if it passes."""
+        if not verify_signature(code, gtin, batch, self._signer):
+            return CheckResult(Outcome.NOT_FOUND)
+        return self._lookup(code, gtin, normalize_batch(batch))
+
+    def check_by_code(self, code: str) -> CheckResult:
+        try:
+            parsed = parse_code(code)
+        except InvalidCode:
+            return CheckResult(Outcome.NOT_FOUND)
+        rec = self._fetch(parsed.serial)
+        if rec is None:
+            return CheckResult(Outcome.NOT_FOUND)
+        gtin, batch, full, state = rec
+        if not verify_signature(code, gtin, batch, self._signer):
+            return CheckResult(Outcome.NOT_FOUND)
+        return self._result_for(full, state, parsed.text)
+
+    def _fetch(self, serial: str):
+        self._count_lookup()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT gtin, batch_id, key_id, signature, state FROM codes WHERE serial_num=%s",
+                (_serial_num(serial),),
+            ).fetchone()
+        if row is None:
+            return None
+        gtin, batch, key_id, signature, state = row
+        return gtin, batch, serial + key_id + signature, state
+
+    def _lookup(self, code: str, gtin: str, batch: str) -> CheckResult:
+        parsed = parse_code(code)
+        rec = self._fetch(parsed.serial)
+        if rec is None or rec[0] != gtin or rec[1] != batch:
+            return CheckResult(Outcome.NOT_FOUND)
+        return self._result_for(rec[2], rec[3], parsed.text)
+
+    @staticmethod
+    def _result_for(full: str, state: str, presented: str) -> CheckResult:
+        if presented != full:
+            return CheckResult(Outcome.NOT_FOUND)
+        st = State(state)
+        if st in (State.ISSUED, State.APPLIED):
+            return CheckResult(Outcome.NOT_RELEASED, st)
+        if st is State.VOIDED:
+            return CheckResult(Outcome.NEVER_APPLIED, st)
+        if st is State.SOLD:
+            return CheckResult(Outcome.SOLD, st)
+        return CheckResult(Outcome.LIVE, st)
+
+
+class PgRegistry(PgChecks):
+    def __init__(self, dsn: str, serials: SerialIssuer, signer: Signer, key_id: str,
+                 hasher: Optional[Hasher] = None):
+        if not signer.has_key(key_id):
+            raise ValueError("signer has no key for the current key ID")
+        super().__init__(dsn, signer, hasher)
+        self._serials = serials
+        self._key_id = key_id
 
     # --- coding run -------------------------------------------------------
 
@@ -160,29 +246,6 @@ class PgRegistry:
                         break
                 out.append(format_short_code(digits))
             return out
-
-    def check_by_short_code(self, text: str) -> CheckResult:
-        """Consumer check by short code: lookup by keyed hash, unsigned. A bad
-        check digit is refused before the database is read."""
-        if self._hasher is None:
-            raise RegistryError("short codes are not enabled")
-        try:
-            digits = parse_short_code(text)
-        except InvalidShortCode:
-            return CheckResult(Outcome.NOT_FOUND)
-        self._count_lookup()
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT c.serial_num, c.key_id, c.signature, c.state"
-                " FROM short_codes s JOIN codes c ON c.serial_num = s.serial_num"
-                " WHERE s.code_hash=%s",
-                (self._hasher.hash_short_code(digits),),
-            ).fetchone()
-        if row is None:
-            return CheckResult(Outcome.NOT_FOUND)
-        serial_num, key_id, signature, state = row
-        full = _full_code(serial_num, key_id, signature)
-        return self._result_for(full, state, full)
 
     def report_applied(self, block_id: str, applied: Iterable[str], spoiled: Iterable[str]) -> bool:
         """True if applied plus spoiled equals the block. A gap holds the batch."""
@@ -278,61 +341,10 @@ class PgRegistry:
         if updated is None:
             raise RegistryError("only a live code can be sold")
 
-    # --- checks -----------------------------------------------------------
+    # --- lookups ----------------------------------------------------------
 
     def has_serial(self, serial: str) -> bool:
         with self._connect() as conn:
             return conn.execute(
                 "SELECT 1 FROM codes WHERE serial_num=%s", (_serial_num(serial),)
             ).fetchone() is not None
-
-    def check(self, code: str, gtin: str, batch: str) -> CheckResult:
-        """Signature first; the registry is read only if it passes."""
-        if not verify_signature(code, gtin, batch, self._signer):
-            return CheckResult(Outcome.NOT_FOUND)
-        return self._lookup(code, gtin, normalize_batch(batch))
-
-    def check_by_code(self, code: str) -> CheckResult:
-        try:
-            parsed = parse_code(code)
-        except InvalidCode:
-            return CheckResult(Outcome.NOT_FOUND)
-        rec = self._fetch(parsed.serial)
-        if rec is None:
-            return CheckResult(Outcome.NOT_FOUND)
-        gtin, batch, full, state = rec
-        if not verify_signature(code, gtin, batch, self._signer):
-            return CheckResult(Outcome.NOT_FOUND)
-        return self._result_for(full, state, parsed.text)
-
-    def _fetch(self, serial: str):
-        self._count_lookup()
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT gtin, batch_id, key_id, signature, state FROM codes WHERE serial_num=%s",
-                (_serial_num(serial),),
-            ).fetchone()
-        if row is None:
-            return None
-        gtin, batch, key_id, signature, state = row
-        return gtin, batch, serial + key_id + signature, state
-
-    def _lookup(self, code: str, gtin: str, batch: str) -> CheckResult:
-        parsed = parse_code(code)
-        rec = self._fetch(parsed.serial)
-        if rec is None or rec[0] != gtin or rec[1] != batch:
-            return CheckResult(Outcome.NOT_FOUND)
-        return self._result_for(rec[2], rec[3], parsed.text)
-
-    @staticmethod
-    def _result_for(full: str, state: str, presented: str) -> CheckResult:
-        if presented != full:
-            return CheckResult(Outcome.NOT_FOUND)
-        st = State(state)
-        if st in (State.ISSUED, State.APPLIED):
-            return CheckResult(Outcome.NOT_RELEASED, st)
-        if st is State.VOIDED:
-            return CheckResult(Outcome.NEVER_APPLIED, st)
-        if st is State.SOLD:
-            return CheckResult(Outcome.SOLD, st)
-        return CheckResult(Outcome.LIVE, st)

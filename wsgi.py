@@ -17,44 +17,24 @@ code), a sealed key vault (ticket E1):
   VERIFIED_VAULT_MASTER_FILE  file holding the vault's master key as hex,
                               kept apart from the vault file
 Keys here are the software versions; an HSM or vault replaces them later.
+
+This is the issuing service. The public check runs separately as
+wsgi_check.py on a read-only database role (ticket E3).
 """
 
 import os
 
 from verified.app import create_app
 from verified.db import PgCounter, apply_migrations
-from verified.interfaces import SoftwareHasher, SoftwarePermuter, SoftwareSigner
+from verified.keyloading import load_keys
 from verified.pg_registry import PgRegistry
 from verified.ratelimit import build_limiter
 from verified.serials import SerialIssuer
 
 
-def keys_from_vault():
-    from verified.vault import SoftwareVault
-
-    with open(os.environ["VERIFIED_VAULT_MASTER_FILE"]) as f:
-        master = bytes.fromhex(f.read().strip())
-    vault = SoftwareVault.open(os.environ["VERIFIED_VAULT_FILE"], master)
-    return vault.signer(), vault.permuter(), vault.hasher(), vault.current_signing_id
-
-
-def keys_from_environment():
-    keys = {}
-    for pair in os.environ["VERIFIED_SIGNING_KEYS"].split(","):
-        key_id, hex_key = pair.split(":")
-        keys[key_id.strip()] = bytes.fromhex(hex_key.strip())
-    permuter = SoftwarePermuter(bytes.fromhex(os.environ["VERIFIED_FF1_KEY"]))
-    short_key = os.environ.get("VERIFIED_SHORT_CODE_KEY", "")
-    hasher = SoftwareHasher(bytes.fromhex(short_key)) if short_key else None
-    return SoftwareSigner(keys), permuter, hasher, os.environ["VERIFIED_CURRENT_KEY"]
-
-
 def build():
     dsn = os.environ["VERIFIED_DSN"]
-    if os.environ.get("VERIFIED_VAULT_FILE"):
-        signer, permuter, hasher, current_key = keys_from_vault()
-    else:
-        signer, permuter, hasher, current_key = keys_from_environment()
+    signer, permuter, hasher, current_key = load_keys()
     apply_migrations(dsn)
     serials = SerialIssuer(permuter, PgCounter(dsn))
     registry = PgRegistry(dsn, serials, signer, current_key, hasher=hasher)
