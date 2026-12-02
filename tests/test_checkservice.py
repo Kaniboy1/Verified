@@ -26,10 +26,11 @@ def check_dsn(pg_clean):
                     CREATE ROLE verified_check LOGIN;
                 END IF;
             END $$""")
+        conn.execute("ALTER ROLE verified_check PASSWORD 'check-test-pw'")
         conn.execute(ROLE_SQL.read_text())
     info = psycopg.conninfo.conninfo_to_dict(pg_clean)
     info["user"] = "verified_check"
-    info.pop("password", None)
+    info["password"] = "check-test-pw"
     return psycopg.conninfo.make_conninfo(**info)
 
 
