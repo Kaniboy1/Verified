@@ -12,7 +12,9 @@ The starting rules are in `sql/004_approvals.sql`. They are read from the approv
 `wsgi.py` creates the gate only when `VERIFIED_APPROVAL_GATE=on`. It is off by default: until products and approvals are entered, turning it on would stop every order on staging.
 
 ## Not built yet
-- Confirmation inputs: loading a daily file and an officer confirming in a portal (J3). Today `ApprovalGate.record` and `set_status` are the entry points.
 - The importer's name matching the registration, and CAC status of the importer (J2, rest).
 - Suspension and expiry effects: warnings before expiry, and amber or red on codes already on the market on the regulator's instruction (J4).
 - The `register` stage has no product registration flow calling it yet.
+
+## Getting approvals in (ticket J3)
+`approval_import.py`. An agency's daily file goes through an adapter (`CsvAdapter`, one per agency, with column renaming) and `import_daily_file`. It reports applied rows and skipped rows by line number: unknown product, unknown status, bad date, missing fields. A file can confirm, suspend or withdraw an approval but cannot restore one an officer withdrew or rejected. `officer_record` and `officer_set` let an officer enter or change an approval by hand; both need an officer account and write to the audit log. Not built: fetching files from the agencies automatically, and a screen for officers. Each agency's real file layout is still to be agreed.
