@@ -149,12 +149,13 @@ class PgChecks:
 
 class PgRegistry(PgChecks):
     def __init__(self, dsn: str, serials: SerialIssuer, signer: Signer, key_id: str,
-                 hasher: Optional[Hasher] = None):
+                 hasher: Optional[Hasher] = None, gate=None):
         if not signer.has_key(key_id):
             raise ValueError("signer has no key for the current key ID")
         super().__init__(dsn, signer, hasher)
         self._serials = serials
         self._key_id = key_id
+        self._gate = gate  # an ApprovalGate (J2); None leaves the gate off
 
     # --- coding run -------------------------------------------------------
 
@@ -168,6 +169,8 @@ class PgRegistry(PgChecks):
 
     def issue_block(self, gtin: str, batch: str, quantity: int) -> PgBlock:
         batch = normalize_batch(batch)
+        if self._gate is not None:
+            self._gate.require(gtin, "order", batch)
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT release_state FROM batches WHERE gtin=%s AND batch_id=%s FOR UPDATE",
@@ -312,6 +315,8 @@ class PgRegistry(PgChecks):
                 raise RegistryError("unknown batch")
             if row[0] == "released":
                 return
+            if self._gate is not None:
+                self._gate.require(gtin, "release", batch)
             bad = conn.execute(
                 "SELECT block_id FROM blocks WHERE gtin=%s AND batch_id=%s AND NOT reconciled LIMIT 1",
                 (gtin, batch),
