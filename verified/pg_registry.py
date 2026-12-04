@@ -47,10 +47,11 @@ def _full_code(serial_num: int, key_id: str, signature: str) -> str:
 
 
 class PgChecks:
-    """Everything a check needs and nothing else: it reads `codes` and
-    `short_codes` and never writes. The check service (ticket E3) runs on this
-    class alone, under a database role that can only read those two tables,
-    so a flaw in the public service cannot issue, release or sell a code."""
+    """Everything a check needs and nothing else: it reads `codes`,
+    `short_codes` and `market_holds` and never writes. The check service
+    (ticket E3) runs on this class alone, under a database role that can only
+    read those tables, so a flaw in the public service cannot issue, release
+    or sell a code."""
 
     def __init__(self, dsn: str, signer: Signer, hasher: Optional[Hasher] = None):
         self._hasher = hasher
@@ -84,16 +85,16 @@ class PgChecks:
         self._count_lookup()
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT c.serial_num, c.key_id, c.signature, c.state"
+                "SELECT c.serial_num, c.key_id, c.signature, c.state, c.gtin, c.batch_id"
                 " FROM short_codes s JOIN codes c ON c.serial_num = s.serial_num"
                 " WHERE s.code_hash=%s",
                 (self._hasher.hash_short_code(digits),),
             ).fetchone()
         if row is None:
             return CheckResult(Outcome.NOT_FOUND)
-        serial_num, key_id, signature, state = row
+        serial_num, key_id, signature, state, gtin, batch = row
         full = _full_code(serial_num, key_id, signature)
-        return self._result_for(full, state, full)
+        return self._result_for(full, state, full, gtin, batch)
 
     def check(self, code: str, gtin: str, batch: str) -> CheckResult:
         """Signature first; the registry is read only if it passes."""
@@ -112,7 +113,7 @@ class PgChecks:
         gtin, batch, full, state = rec
         if not verify_signature(code, gtin, batch, self._signer):
             return CheckResult(Outcome.NOT_FOUND)
-        return self._result_for(full, state, parsed.text)
+        return self._result_for(full, state, parsed.text, gtin, batch)
 
     def _fetch(self, serial: str):
         self._count_lookup()
@@ -131,10 +132,9 @@ class PgChecks:
         rec = self._fetch(parsed.serial)
         if rec is None or rec[0] != gtin or rec[1] != batch:
             return CheckResult(Outcome.NOT_FOUND)
-        return self._result_for(rec[2], rec[3], parsed.text)
+        return self._result_for(rec[2], rec[3], parsed.text, rec[0], rec[1])
 
-    @staticmethod
-    def _result_for(full: str, state: str, presented: str) -> CheckResult:
+    def _result_for(self, full: str, state: str, presented: str, gtin: str, batch: str) -> CheckResult:
         if presented != full:
             return CheckResult(Outcome.NOT_FOUND)
         st = State(state)
@@ -142,9 +142,22 @@ class PgChecks:
             return CheckResult(Outcome.NOT_RELEASED, st)
         if st is State.VOIDED:
             return CheckResult(Outcome.NEVER_APPLIED, st)
+        # a code on the market: a regulator's hold on its product or batch shows as a warning
+        advisory = self._advisory(gtin, batch)
         if st is State.SOLD:
-            return CheckResult(Outcome.SOLD, st)
-        return CheckResult(Outcome.LIVE, st)
+            return CheckResult(Outcome.SOLD, st, advisory)
+        return CheckResult(Outcome.LIVE, st, advisory)
+
+    def _advisory(self, gtin: str, batch: str) -> Optional[str]:
+        """The strongest active hold on this product or batch. A lookup that fails
+        raises, so a check never shows a plain Genuine when it could not look."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT level FROM market_holds WHERE gtin=%s AND cleared_at IS NULL"
+                " AND (batch_id IS NULL OR batch_id=%s) ORDER BY (level='red') DESC LIMIT 1",
+                (gtin, batch),
+            ).fetchone()
+        return row[0] if row else None
 
 
 class PgRegistry(PgChecks):

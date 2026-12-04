@@ -182,6 +182,23 @@ def _audit_result(env, alerter) -> Result:
         return Result("audit", False, f"audit check could not run: {type(exc).__name__}")
 
 
+def _approvals_result(env, days: int = 30) -> Result:
+    """Approvals that lapse soon (J4). Only when the database is configured."""
+    if not env.get("VERIFIED_DSN"):
+        return Result("approvals", True, "skipped: VERIFIED_DSN not set")
+    try:
+        from .approval_gate import ApprovalGate
+
+        rows = ApprovalGate(env["VERIFIED_DSN"]).expiring(days)
+    except Exception as exc:
+        return Result("approvals", False, f"approval expiry check could not run: {type(exc).__name__}")
+    if not rows:
+        return Result("approvals", True, f"no approvals lapse within {days} days")
+    shown = "; ".join(f"{g} {a} {t} {e}" for g, a, t, _r, e in rows[:5])
+    more = f" (and {len(rows) - 5} more)" if len(rows) > 5 else ""
+    return Result("approvals", False, f"{len(rows)} approvals lapse within {days} days: {shown}{more}")
+
+
 def main(env=os.environ) -> int:
     urls = [u for u in env.get("VERIFIED_MONITOR_URLS", "http://127.0.0.1:8000/health,http://127.0.0.1:8001/health").split(",") if u]
     units = [u for u in env.get("VERIFIED_MONITOR_UNITS", "verified-core,verified-check").split(",") if u]
@@ -193,6 +210,7 @@ def main(env=os.environ) -> int:
     ]
     alerter = Alerter.from_env(env)
     results.append(_audit_result(env, alerter))
+    results.append(_approvals_result(env))
     run_checks(results, alerter, env.get("VERIFIED_MONITOR_STATE", "/var/lib/verified-monitor.json"),
                hostname=env.get("VERIFIED_HOSTNAME", "staging"))
     for r in results:

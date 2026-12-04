@@ -21,6 +21,7 @@ def create_app(registry: Registry, domain: str, api_key: str = "",
         return jsonify(
             outcome=result.outcome.value,
             state=result.state.value if result.state else None,
+            advisory=result.advisory,
         )
 
     @app.get("/01/<gtin>/10/<batch>/21/<code>")

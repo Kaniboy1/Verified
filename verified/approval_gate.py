@@ -13,7 +13,7 @@ are alternatives: any one passes the group.
 """
 
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from typing import Callable, List, Optional
 
 import psycopg
@@ -121,6 +121,18 @@ class ApprovalGate:
             ).fetchone()
         if done is None:
             raise RegistryError("unknown approval")
+
+    def expiring(self, within_days: int = 30):
+        """Confirmed approvals that lapse within the next days (or already have),
+        soonest first, so a maker can renew before orders stop (J4)."""
+        limit = self._today() + timedelta(days=within_days)
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT a.gtin, a.agency, a.approval_type, a.reference, a.expires_on"
+                " FROM approvals a WHERE a.status='confirmed' AND a.expires_on IS NOT NULL"
+                " AND a.expires_on <= %s ORDER BY a.expires_on, a.gtin",
+                (limit,),
+            ).fetchall()
 
     # --- the gate ---------------------------------------------------------
     def check(self, gtin: str, stage: str, batch: Optional[str] = None) -> GateResult:

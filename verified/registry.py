@@ -87,6 +87,7 @@ class Batch:
 class CheckResult:
     outcome: Outcome
     state: Optional[State] = None
+    advisory: Optional[str] = None  # "amber" or "red": a regulator's instruction (J4)
 
 
 class Registry:
