@@ -2,8 +2,6 @@
 
 Four checks: the service answers its health check, the disk is not nearly
 full, the nightly backup is recent, and the service log is not full of errors.
-A fifth, the audit chain, runs when the database and audit key are configured
-(see auditwatch.py).
 A failing check sends one alert, repeats at most every REPEAT_HOURS while it
 keeps failing, and sends one "recovered" note when it clears. Alerts go to
 email when VERIFIED_ALERT_EMAIL and the SMTP settings are set, and are always
@@ -65,7 +63,8 @@ def check_disk(path: str = "/", max_percent: int = DISK_MAX_PERCENT, usage=shuti
 def check_backup(directory: str, max_hours: int = BACKUP_MAX_HOURS, now: Optional[float] = None) -> Result:
     now = time.time() if now is None else now
     try:
-        files = [p for p in Path(directory).glob("*") if p.is_file()] if Path(directory).is_dir() else []
+        # os.scandir raises on an unreadable folder; Path.glob quietly returns nothing
+        files = [Path(e.path) for e in os.scandir(directory) if e.is_file()] if Path(directory).is_dir() else []
     except PermissionError:
         return Result("backup", False, f"cannot read {directory}: give the service user read access")
     if not files:

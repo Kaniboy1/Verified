@@ -119,12 +119,10 @@ def test_audit_check_is_skipped_without_configuration():
 
 
 def test_unreadable_backup_folder_is_reported(tmp_path, monkeypatch):
-    from pathlib import Path
-
-    def deny(self, pattern):
+    def deny(path):
         raise PermissionError()
 
-    monkeypatch.setattr(Path, "glob", deny)
+    monkeypatch.setattr("os.scandir", deny)  # what an unreadable folder does
     (tmp_path / "x").write_text("1")
     r = check_backup(str(tmp_path))
     assert not r.ok and "cannot read" in r.detail
