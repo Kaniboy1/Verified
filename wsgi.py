@@ -11,20 +11,22 @@ Settings come from environment variables (never from the repo):
                         each worker counts in its own memory
   VERIFIED_SHORT_CODE_KEY  hex key (at least 16 bytes) for short-code hashing;
                         without it short codes are switched off
+  VERIFIED_APPROVAL_GATE  set to "on" to refuse code orders and releases for a
+                        product whose regulatory approvals are not confirmed
+                        (tickets J1, J2). Off by default until products and
+                        approvals are entered
 Or, instead of the four key variables above (signing, current, FF1, short
 code), a sealed key vault (ticket E1):
   VERIFIED_VAULT_FILE         the sealed vault file
   VERIFIED_VAULT_MASTER_FILE  file holding the vault's master key as hex,
                               kept apart from the vault file
 Keys here are the software versions; an HSM or vault replaces them later.
-
-This is the issuing service. The public check runs separately as
-wsgi_check.py on a read-only database role (ticket E3).
 """
 
 import os
 
 from verified.app import create_app
+from verified.approval_gate import ApprovalGate
 from verified.db import PgCounter, apply_migrations
 from verified.keyloading import load_keys
 from verified.pg_registry import PgRegistry
@@ -37,7 +39,8 @@ def build():
     signer, permuter, hasher, current_key = load_keys()
     apply_migrations(dsn)
     serials = SerialIssuer(permuter, PgCounter(dsn))
-    registry = PgRegistry(dsn, serials, signer, current_key, hasher=hasher)
+    gate = ApprovalGate(dsn) if os.environ.get("VERIFIED_APPROVAL_GATE") == "on" else None
+    registry = PgRegistry(dsn, serials, signer, current_key, hasher=hasher, gate=gate)
     limiter = build_limiter(os.environ.get("VERIFIED_REDIS_URL"))
     return create_app(registry, os.environ["VERIFIED_DOMAIN"], os.environ.get("VERIFIED_API_KEY", ""), limiter=limiter)
 
