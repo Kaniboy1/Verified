@@ -13,8 +13,14 @@ The starting rules are in `sql/004_approvals.sql`. They are read from the approv
 
 ## Not built yet
 - The importer's name matching the registration, and CAC status of the importer (J2, rest).
-- Suspension and expiry effects: warnings before expiry, and amber or red on codes already on the market on the regulator's instruction (J4).
 - The `register` stage has no product registration flow calling it yet.
 
 ## Getting approvals in (ticket J3)
 `approval_import.py`. An agency's daily file goes through an adapter (`CsvAdapter`, one per agency, with column renaming) and `import_daily_file`. It reports applied rows and skipped rows by line number: unknown product, unknown status, bad date, missing fields. A file can confirm, suspend or withdraw an approval but cannot restore one an officer withdrew or rejected. `officer_record` and `officer_set` let an officer enter or change an approval by hand; both need an officer account and write to the audit log. Not built: fetching files from the agencies automatically, and a screen for officers. Each agency's real file layout is still to be agreed.
+
+## When an approval lapses or is withdrawn (ticket J4)
+- Orders and releases stop by themselves: the gate fails on a suspended, withdrawn or expired approval.
+- Warning before expiry: `ApprovalGate.expiring(days)` lists confirmed approvals that lapse within the window. The monitor checks it every run (30 days) and alerts the operators. Not built: telling the maker directly. That needs the maker's contact details and mail sending from the registry.
+- Codes already on the market: on the regulator's instruction an officer sets a market hold (`market_holds.py`), amber (caution) or red (do not buy), for a whole product or one batch, with a reason. Every set and clear is audit-logged. The check result carries it as `advisory` (`amber`, `red` or null) beside the normal outcome, and the check API returns it. Holds apply to live and sold codes. If the hold lookup itself fails, the check fails with an error rather than showing a plain result.
+- The website must show the advisory. Until it does, a hold is recorded and returned by the API but a shopper would still see Genuine.
+- Table `market_holds` (`sql/005_market_holds.sql`). The read-only check role can read it and cannot change it. After adding it, run `deploy/check_role.sql` again before restarting the check service.
