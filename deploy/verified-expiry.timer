@@ -1,0 +1,9 @@
+[Unit]
+Description=Run Verified block expiry once a day
+
+[Timer]
+OnCalendar=*-*-* 02:10:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

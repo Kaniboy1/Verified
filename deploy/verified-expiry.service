@@ -1,0 +1,9 @@
+[Unit]
+Description=Expire Verified code blocks not released within 30 days
+
+[Service]
+Type=oneshot
+User=verified
+WorkingDirectory=/opt/verified/app
+EnvironmentFile=-/etc/verified-monitor.env
+ExecStart=/opt/verified/venv/bin/python -m verified.block_expiry
