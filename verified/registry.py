@@ -161,6 +161,22 @@ class Registry:
         with self._lock:
             return [self._codes[s].full_code for s in self._blocks[block_id].serials]
 
+    def sealed_block(self, block_id: str, line_point: bytes) -> bytes:
+        """The block's codes encrypted to one line's key (J6, D-30): the only form in
+        which a block should leave the registry. Refused for an expired or released block."""
+        from .block_wrap import seal_block
+
+        with self._lock:
+            block = self._blocks.get(block_id)
+            if block is None:
+                raise RegistryError("unknown block")
+            if block.expired:
+                raise RegistryError("block expired; order a new block")
+            if self._batches[(block.gtin, block.batch)].released:
+                raise RegistryError("batch already released")
+            codes = [self._codes[s].full_code for s in block.serials]
+            return seal_block(codes, line_point, block_id, block.gtin, block.batch)
+
     def issue_short_codes(self, block_id: str) -> List[str]:
         """One short code per unit in a block, in block order, as printed
         (four groups of four). Only the keyed hashes are kept, so this is the

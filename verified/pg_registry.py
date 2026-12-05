@@ -222,6 +222,25 @@ class PgRegistry(PgChecks):
             ).fetchall()
         return [_full_code(*r) for r in rows]
 
+    def sealed_block(self, block_id: str, line_point: bytes) -> bytes:
+        """The block's codes encrypted to one line's key (J6, D-30): the only form in
+        which a block should leave the registry. Refused for an expired or released block."""
+        from .block_wrap import seal_block
+
+        with self._connect() as conn:
+            block = conn.execute(
+                "SELECT b.gtin, b.batch_id, b.expired, ba.release_state FROM blocks b"
+                " JOIN batches ba ON ba.gtin=b.gtin AND ba.batch_id=b.batch_id WHERE b.block_id=%s",
+                (block_id,),
+            ).fetchone()
+        if block is None:
+            raise RegistryError("unknown block")
+        if block[2]:
+            raise RegistryError("block expired; order a new block")
+        if block[3] != "draft":
+            raise RegistryError("batch already released")
+        return seal_block(self.block_codes(block_id), line_point, block_id, block[0], block[1])
+
     def issue_short_codes(self, block_id: str) -> List[str]:
         """One short code per unit in a block, in block order, as printed.
         Only keyed hashes are stored, so this is the one time the plain codes
