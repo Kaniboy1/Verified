@@ -5,6 +5,7 @@ selling a code, are conditional updates, so two sellers cannot both win.
 """
 
 import threading
+from datetime import datetime, timedelta, timezone
 from typing import Iterable, List, Optional
 
 import psycopg
@@ -13,6 +14,8 @@ from . import crockford
 from .codes import InvalidCode, build_code, normalize_batch, parse_code, verify_signature
 from .interfaces import Hasher, Signer
 from .registry import (
+    _balance,
+    BLOCK_LIFE_DAYS,
     BatchHeld,
     CheckResult,
     Outcome,
@@ -47,11 +50,10 @@ def _full_code(serial_num: int, key_id: str, signature: str) -> str:
 
 
 class PgChecks:
-    """Everything a check needs and nothing else: it reads `codes`,
-    `short_codes` and `market_holds` and never writes. The check service
-    (ticket E3) runs on this class alone, under a database role that can only
-    read those tables, so a flaw in the public service cannot issue, release
-    or sell a code."""
+    """Everything a check needs and nothing else: it reads `codes` and
+    `short_codes` and never writes. The check service (ticket E3) runs on this
+    class alone, under a database role that can only read those two tables,
+    so a flaw in the public service cannot issue, release or sell a code."""
 
     def __init__(self, dsn: str, signer: Signer, hasher: Optional[Hasher] = None):
         self._hasher = hasher
@@ -228,10 +230,13 @@ class PgRegistry(PgChecks):
             raise RegistryError("short codes are not enabled")
         with self._connect() as conn:
             block = conn.execute(
-                "SELECT gtin, batch_id FROM blocks WHERE block_id=%s", (block_id,)
+                "SELECT gtin, batch_id, expired FROM blocks WHERE block_id=%s", (block_id,)
             ).fetchone()
             if block is None:
                 raise RegistryError("unknown block")
+            if block[2]:
+                raise RegistryError("block expired; order a new block")
+            block = block[:2]
             state = conn.execute(
                 "SELECT release_state FROM batches WHERE gtin=%s AND batch_id=%s FOR UPDATE",
                 block,
@@ -263,17 +268,21 @@ class PgRegistry(PgChecks):
                 out.append(format_short_code(digits))
             return out
 
-    def report_applied(self, block_id: str, applied: Iterable[str], spoiled: Iterable[str]) -> bool:
-        """True if applied plus spoiled equals the block. A gap holds the batch."""
+    def report_applied(self, block_id: str, applied: Iterable[str], spoiled: Iterable[str],
+                       unused: Iterable[str] = ()) -> bool:
+        """True if applied, spoiled and unused together equal the block, by serial.
+        A gap holds the batch. Unused codes stay issued until release, then are voided."""
         with self._connect() as conn:
             block = conn.execute(
-                "SELECT gtin, batch_id FROM blocks WHERE block_id=%s", (block_id,)
+                "SELECT gtin, batch_id, expired FROM blocks WHERE block_id=%s", (block_id,)
             ).fetchone()
             if block is None:
                 raise RegistryError("unknown block")
+            if block[2]:
+                raise RegistryError("block expired; order a new block")
             state = conn.execute(
                 "SELECT release_state FROM batches WHERE gtin=%s AND batch_id=%s FOR UPDATE",
-                block,
+                block[:2],
             ).fetchone()[0]
             if state != "draft":
                 raise RegistryError("batch already released; late reports are refused")
@@ -285,8 +294,10 @@ class PgRegistry(PgChecks):
             }
             applied_set = self._members(in_block, applied)
             spoiled_set = self._members(in_block, spoiled)
-            if applied_set & spoiled_set:
-                raise RegistryError("a code cannot be both applied and spoiled")
+            unused_set = self._members(in_block, unused)
+            if (applied_set & spoiled_set) or (applied_set & unused_set) or (spoiled_set & unused_set):
+                raise RegistryError("a code can be in only one of applied, spoiled and unused")
+            conn.execute("UPDATE codes SET reported_unused=false WHERE block_id=%s", (block_id,))
             if applied_set:
                 conn.execute(
                     "UPDATE codes SET state='applied' WHERE serial_num = ANY(%s)", (sorted(applied_set),)
@@ -295,16 +306,43 @@ class PgRegistry(PgChecks):
                 conn.execute(
                     "UPDATE codes SET state='voided' WHERE serial_num = ANY(%s)", (sorted(spoiled_set),)
                 )
-            reconciled = (applied_set | spoiled_set) == set(in_block)
+            if unused_set:
+                conn.execute(
+                    "UPDATE codes SET state='issued', reported_unused=true WHERE serial_num = ANY(%s)",
+                    (sorted(unused_set),),
+                )
+            reconciled = (applied_set | spoiled_set | unused_set) == set(in_block)
             conn.execute(
                 "UPDATE blocks SET reported=true, reconciled=%s WHERE block_id=%s",
                 (reconciled, block_id),
             )
             conn.execute(
-                "INSERT INTO line_reports (block_id, applied_count, spoiled_count) VALUES (%s,%s,%s)",
-                (block_id, len(applied_set), len(spoiled_set)),
+                "INSERT INTO line_reports (block_id, applied_count, spoiled_count, unused_count)"
+                " VALUES (%s,%s,%s,%s)",
+                (block_id, len(applied_set), len(spoiled_set), len(unused_set)),
             )
             return reconciled
+
+    def reconciliation(self, block_id: str) -> dict:
+        """Where a block stands: counts by serial, and whether it balances."""
+        with self._connect() as conn:
+            block = conn.execute(
+                "SELECT quantity, expired FROM blocks WHERE block_id=%s", (block_id,)
+            ).fetchone()
+            if block is None:
+                raise RegistryError("unknown block")
+            row = conn.execute(
+                "SELECT"
+                " count(*) FILTER (WHERE reported_unused),"
+                " count(*) FILTER (WHERE NOT reported_unused AND state IN ('applied','live','sold')),"
+                " count(*) FILTER (WHERE NOT reported_unused AND state='voided')"
+                " FROM codes WHERE block_id=%s",
+                (block_id,),
+            ).fetchone()
+        return _balance(block_id, block[0], row[1], row[2], row[0], block[1])
+
+    def expire_blocks(self, now: Optional[datetime] = None, days: int = BLOCK_LIFE_DAYS) -> List[str]:
+        return expire_blocks(self._dsn, now, days)
 
     @staticmethod
     def _members(in_block, codes) -> set:
@@ -331,7 +369,8 @@ class PgRegistry(PgChecks):
             if self._gate is not None:
                 self._gate.require(gtin, "release", batch)
             bad = conn.execute(
-                "SELECT block_id FROM blocks WHERE gtin=%s AND batch_id=%s AND NOT reconciled LIMIT 1",
+                "SELECT block_id FROM blocks WHERE gtin=%s AND batch_id=%s"
+                " AND NOT reconciled AND NOT expired LIMIT 1",
                 (gtin, batch),
             ).fetchone()
             if bad:
@@ -359,10 +398,38 @@ class PgRegistry(PgChecks):
         if updated is None:
             raise RegistryError("only a live code can be sold")
 
-    # --- lookups ----------------------------------------------------------
+    # --- checks -----------------------------------------------------------
 
     def has_serial(self, serial: str) -> bool:
         with self._connect() as conn:
             return conn.execute(
                 "SELECT 1 FROM codes WHERE serial_num=%s", (_serial_num(serial),)
             ).fetchone() is not None
+
+
+def expire_blocks(dsn: str, now: Optional[datetime] = None, days: int = BLOCK_LIFE_DAYS) -> List[str]:
+    """Void every block whose batch is still a draft `days` after the block was made.
+    Returns the block IDs. Each block is its own transaction, under the batch lock,
+    so a release in the same moment either wins (nothing expires) or loses (the
+    block is voided and the release skips it)."""
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=days)
+    done = []
+    with psycopg.connect(dsn) as conn:
+        due = conn.execute(
+            "SELECT block_id, gtin, batch_id FROM blocks"
+            " WHERE NOT expired AND created_at < %s ORDER BY block_id",
+            (cutoff,),
+        ).fetchall()
+    for block_id, gtin, batch in due:
+        with psycopg.connect(dsn) as conn:
+            state = conn.execute(
+                "SELECT release_state FROM batches WHERE gtin=%s AND batch_id=%s FOR UPDATE",
+                (gtin, batch),
+            ).fetchone()
+            if state is None or state[0] != "draft":
+                continue
+            conn.execute("UPDATE codes SET state='voided' WHERE block_id=%s", (block_id,))
+            conn.execute("UPDATE blocks SET expired=true WHERE block_id=%s", (block_id,))
+        done.append(block_id)
+    return done

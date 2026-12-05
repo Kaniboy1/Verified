@@ -10,6 +10,7 @@ behind the same methods.
 
 import threading
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Dict, Iterable, List, Optional, Set
 
@@ -28,6 +29,8 @@ from .shortcode import (
     new_short_code,
     parse_short_code,
 )
+
+BLOCK_LIFE_DAYS = 30  # a block not released within this long expires (J7, D-29)
 
 
 class State(Enum):
@@ -51,7 +54,7 @@ class RegistryError(Exception):
 
 
 class BatchHeld(RegistryError):
-    """Applied and spoiled codes do not add up to the block."""
+    """Applied, spoiled and unused codes do not add up to the block."""
 
 
 @dataclass
@@ -73,6 +76,9 @@ class Block:
     serials: List[str]
     reported: bool = False
     reconciled: bool = False
+    unused: Set[str] = field(default_factory=set)  # serials the line reported as never printed
+    expired: bool = False
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 @dataclass
@@ -88,6 +94,15 @@ class CheckResult:
     outcome: Outcome
     state: Optional[State] = None
     advisory: Optional[str] = None  # "amber" or "red": a regulator's instruction (J4)
+
+
+def _balance(block_id, size, applied, spoiled, unused, expired) -> dict:
+    unaccounted = size - applied - spoiled - unused
+    return {
+        "block_id": block_id, "block": size, "applied": applied, "spoiled": spoiled,
+        "unused": unused, "unaccounted": unaccounted,
+        "reconciled": unaccounted == 0 and not expired, "expired": expired,
+    }
 
 
 class Registry:
@@ -158,6 +173,8 @@ class Registry:
             block = self._blocks.get(block_id)
             if block is None:
                 raise RegistryError("unknown block")
+            if block.expired:
+                raise RegistryError("block expired; order a new block")
             if self._batches[(block.gtin, block.batch)].released:
                 raise RegistryError("batch already released")
             if block_id in self._short_blocks:
@@ -192,31 +209,74 @@ class Registry:
         return self._result_for(rec, rec.full_code)
 
     def report_applied(
-        self, block_id: str, applied: Iterable[str], spoiled: Iterable[str]
+        self, block_id: str, applied: Iterable[str], spoiled: Iterable[str],
+        unused: Iterable[str] = (),
     ) -> bool:
         """Record the line's report. Returns True if it reconciles to the block.
 
-        Spoiled includes codes printed badly and codes never used, reported as
-        destroyed. A gap leaves the batch held.
+        Applied, spoiled (printed badly, destroyed) and unused (never printed)
+        must together account for every code in the block, by serial. A gap
+        leaves the batch held. Unused codes are voided at release (D-29).
         """
         with self._lock:
             block = self._blocks.get(block_id)
             if block is None:
                 raise RegistryError("unknown block")
+            if block.expired:
+                raise RegistryError("block expired; order a new block")
             batch = self._batches[(block.gtin, block.batch)]
             if batch.released:
                 raise RegistryError("batch already released; late reports are refused")
             applied_serials = self._serials_in_block(block, applied)
             spoiled_serials = self._serials_in_block(block, spoiled)
-            if applied_serials & spoiled_serials:
-                raise RegistryError("a code cannot be both applied and spoiled")
+            unused_serials = self._serials_in_block(block, unused)
+            if (applied_serials & spoiled_serials) or (applied_serials & unused_serials) \
+                    or (spoiled_serials & unused_serials):
+                raise RegistryError("a code can be in only one of applied, spoiled and unused")
             for serial in applied_serials:
                 self._codes[serial].state = State.APPLIED
             for serial in spoiled_serials:
                 self._codes[serial].state = State.VOIDED
+            for serial in unused_serials:
+                self._codes[serial].state = State.ISSUED
+            block.unused = unused_serials
             block.reported = True
-            block.reconciled = (applied_serials | spoiled_serials) == set(block.serials)
+            block.reconciled = (applied_serials | spoiled_serials | unused_serials) == set(block.serials)
             return block.reconciled
+
+    def reconciliation(self, block_id: str) -> dict:
+        """Where a block stands: counts by serial, and whether it balances."""
+        with self._lock:
+            block = self._blocks.get(block_id)
+            if block is None:
+                raise RegistryError("unknown block")
+            applied = spoiled = unused = 0
+            for serial in block.serials:
+                st = self._codes[serial].state
+                if serial in block.unused:
+                    unused += 1
+                elif st in (State.APPLIED, State.LIVE, State.SOLD):
+                    applied += 1
+                elif st is State.VOIDED:
+                    spoiled += 1
+            return _balance(block_id, len(block.serials), applied, spoiled, unused, block.expired)
+
+    def expire_blocks(self, now: Optional[datetime] = None, days: int = BLOCK_LIFE_DAYS) -> List[str]:
+        """Void every block of a batch that is still a draft after `days`. Returns the block IDs."""
+        now = now or datetime.now(timezone.utc)
+        cutoff = now - timedelta(days=days)
+        done = []
+        with self._lock:
+            for block in self._blocks.values():
+                if block.expired or block.created_at >= cutoff:
+                    continue
+                if self._batches[(block.gtin, block.batch)].released:
+                    continue
+                block.expired = True
+                for serial in block.serials:
+                    self._codes[serial].state = State.VOIDED
+                done.append(block.block_id)
+        return done
 
     def release_batch(self, gtin: str, batch: str) -> None:
         batch = normalize_batch(batch)
@@ -227,7 +287,8 @@ class Registry:
             if record.released:
                 return
             for block_id in record.block_ids:
-                if not self._blocks[block_id].reconciled:
+                blk = self._blocks[block_id]
+                if not blk.reconciled and not blk.expired:
                     raise BatchHeld(f"block {block_id} does not reconcile; batch held")
             for block_id in record.block_ids:
                 for serial in self._blocks[block_id].serials:
