@@ -19,7 +19,12 @@ from typing import Tuple
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
+
+try:  # cryptography 43 and later keep CFB (the TPM's own mode) in the decrepit module
+    from cryptography.hazmat.decrepit.ciphers.modes import CFB
+except ImportError:  # older versions
+    from cryptography.hazmat.primitives.ciphers.modes import CFB
 
 from .line_keys import AttestationError
 
@@ -48,7 +53,7 @@ def _sized(b: bytes) -> bytes:
 def _seal(seed: bytes, ak_name: bytes, credential: bytes) -> bytes:
     sym = kdfa(seed, b"STORAGE", ak_name, b"", 128)
     mac_key = kdfa(seed, b"INTEGRITY", b"", b"", 256)
-    enc = Cipher(algorithms.AES(sym), modes.CFB(b"\0" * 16)).encryptor()
+    enc = Cipher(algorithms.AES(sym), CFB(b"\0" * 16)).encryptor()
     enc_identity = enc.update(_sized(credential)) + enc.finalize()
     outer = hmac.new(mac_key, enc_identity + ak_name, hashlib.sha256).digest()
     return _sized(_sized(outer) + enc_identity)  # TPM2B_ID_OBJECT
@@ -92,7 +97,7 @@ def activate_credential(ek_private, ak_name: bytes, blob: bytes, secret: bytes) 
     mac_key = kdfa(seed, b"INTEGRITY", b"", b"", 256)
     if not hmac.compare_digest(hmac.new(mac_key, enc_identity + ak_name, hashlib.sha256).digest(), outer):
         raise AttestationError("credential is not for this attestation key")
-    dec = Cipher(algorithms.AES(kdfa(seed, b"STORAGE", ak_name, b"", 128)), modes.CFB(b"\0" * 16)).decryptor()
+    dec = Cipher(algorithms.AES(kdfa(seed, b"STORAGE", ak_name, b"", 128)), CFB(b"\0" * 16)).decryptor()
     plain = dec.update(enc_identity) + dec.finalize()
     return plain[2:2 + struct.unpack(">H", plain[:2])[0]]
 
