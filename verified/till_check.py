@@ -238,11 +238,11 @@ class TillCheck:
             return self._event(store_id, sale_id, gtin, serial, NOT_FOUND, t)
         with psycopg.connect(self._dsn) as conn:
             row = conn.execute(
-                "SELECT gtin, hold, restricted_store FROM codes WHERE serial_num=%s", (serial,)
+                "SELECT gtin, hold, restricted_store, state FROM codes WHERE serial_num=%s", (serial,)
             ).fetchone()
         if row is None or row[0] != gtin:
             return self._event(store_id, sale_id, gtin, serial, NOT_FOUND, t)   # a real code on the wrong product
-        _, hold, restricted_store = row
+        _, hold, restricted_store, state = row
         if res.outcome is Outcome.NOT_RELEASED:
             return self._event(store_id, sale_id, gtin, serial, NOT_RELEASED, t)
         if res.advisory == "red":
@@ -253,7 +253,7 @@ class TillCheck:
             return self._event(store_id, sale_id, gtin, serial, UNDER_CHECK, t)
         if hold == "restricted" and str(restricted_store) != str(store_id):
             return self._event(store_id, sale_id, gtin, serial, RESTRICTED_ELSEWHERE, t)
-        if res.outcome is Outcome.SOLD:
+        if state == "sold":   # from the row, not the outcome: a held code's outcome is COPIED or UNDER_CHECK
             return self._event(store_id, sale_id, gtin, serial, SOLD, t)
         if require_receipt and not self._received(store_id, serial):
             return self._event(store_id, sale_id, gtin, serial, NOT_RECEIVED, t)

@@ -267,3 +267,12 @@ def test_two_tills_racing_for_one_code_only_one_wins(tc, reg, store, store_b):
     [t.start() for t in th]
     [t.join() for t in th]
     assert sorted(out) == [IN_OTHER_SALE, SELL]
+
+
+def test_a_sold_code_restricted_to_this_store_still_reads_sold(tc, reg, store):
+    codes = live(reg)
+    enrol(tc, store)
+    tc.scan(store, "s1", GTIN, codes[0], now=T0)
+    tc.confirm_sale(store, "s1", T0)
+    tc.set_hold(codes[0], "restricted", "staff1", "r", restricted_store=store)
+    assert tc.scan(store, "s2", GTIN, codes[0], now=T0).result == SOLD
