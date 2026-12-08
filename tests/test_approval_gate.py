@@ -20,8 +20,8 @@ def gate(pg_clean):
     return ApprovalGate(pg_clean, today=lambda: TODAY)
 
 
-def confirm(gate, gtin, agency, atype, ref="R1", **kw):
-    return gate.record(gtin, agency, atype, ref, "officer", status="confirmed", **kw)
+def confirm(gate, gtin, agency, atype, ref="R1", holder="Acme Ltd", **kw):
+    return gate.record(gtin, agency, atype, ref, "officer", status="confirmed", holder_name=holder, **kw)
 
 
 def medicine(gate, gtin=GTIN, **kw):
@@ -95,7 +95,7 @@ def test_conditions_standard_and_import(gate):
     assert reasons(gate.check(GTIN, "order")) == {("SON", "mancap"): "missing"}  # local: MANCAP
     confirm(gate, GTIN, "SON", "mancap")
     assert gate.check(GTIN, "order").ok
-    gate.add_product(GTIN, "Soap", "cosmetics_detergents", imported=True, standard_applies=True)
+    gate.add_product(GTIN, "Soap", "cosmetics_detergents", imported=True, standard_applies=True, importer_name="Acme Limited")
     assert reasons(gate.check(GTIN, "order")) == {("SON", "soncap_product_certificate"): "missing"}
 
 
@@ -106,12 +106,12 @@ def test_engine_oil_always_needs_son_and_nmdpra(gate):
     assert reasons(gate.check(GTIN, "order")) == {("SON", "mancap"): "missing"}  # local oil: MANCAP
     confirm(gate, GTIN, "SON", "mancap")
     assert gate.check(GTIN, "order").ok
-    gate.add_product(GTIN, "Oil", "engine_oil", imported=True)  # imported oil: SONCAP, no flag needed
+    gate.add_product(GTIN, "Oil", "engine_oil", imported=True, importer_name="Acme Limited")  # imported oil: SONCAP, no flag needed
     assert reasons(gate.check(GTIN, "order")) == {("SON", "soncap_product_certificate"): "missing"}
 
 
 def test_imported_standard_goods_need_a_certificate_of_conformity_at_release(gate):
-    gate.add_product(GTIN, "Oil", "engine_oil", imported=True, standard_applies=True)
+    gate.add_product(GTIN, "Oil", "engine_oil", imported=True, standard_applies=True, importer_name="Acme Limited")
     for agency, atype in (("CAC", "company"), ("NMDPRA", "approval"),
                           ("SON", "soncap_product_certificate")):
         confirm(gate, GTIN, agency, atype)
@@ -210,3 +210,69 @@ def test_the_release_still_holds_a_batch_that_does_not_reconcile(pg_clean, gate,
     reg.report_applied(block.block_id, codes[:2], [])
     with pytest.raises(BatchHeld):
         reg.release_batch(GTIN, "LOT42")
+
+
+def imported_oil(gate, importer="Acme Limited"):
+    gate.add_product(GTIN, "Oil", "engine_oil", imported=True, importer_name=importer)
+    for agency, atype in (("CAC", "company"), ("NMDPRA", "approval"), ("SON", "soncap_product_certificate")):
+        confirm(gate, GTIN, agency, atype)
+
+
+def test_imported_product_passes_when_approvals_are_held_by_its_importer(gate):
+    imported_oil(gate)
+    assert gate.check(GTIN, "order").ok
+
+
+def test_importer_name_comparison_ignores_case_punctuation_and_ltd_limited(gate):
+    imported_oil(gate, importer="ACME  LIMITED.")
+    assert gate.check(GTIN, "order").ok
+    gate.add_product(GTIN, "Oil", "engine_oil", imported=True, importer_name="Acme & Sons Ltd")
+    confirm(gate, GTIN, "CAC", "company", holder="ACME AND SONS LIMITED")
+    assert reasons(gate.check(GTIN, "order")).get(("CAC", "company")) is None
+
+
+def test_a_different_company_name_is_a_mismatch_and_is_named(gate):
+    imported_oil(gate)
+    confirm(gate, GTIN, "SON", "soncap_product_certificate", ref="R2", holder="Acme Nigeria Ltd")
+    gate.add_product(GTIN, "Oil", "engine_oil", imported=True, importer_name="Beta Ltd")
+    r = reasons(gate.check(GTIN, "order"))
+    assert r == {("CAC", "company"): "importer_mismatch", ("NMDPRA", "approval"): "importer_mismatch",
+                 ("SON", "soncap_product_certificate"): "importer_mismatch"}
+
+
+def test_an_approval_without_a_holder_name_does_not_pass_for_an_imported_product(gate):
+    imported_oil(gate)
+    confirm(gate, GTIN, "NMDPRA", "approval", holder=None)  # same record, no new name: keeps the old one
+    assert gate.check(GTIN, "order").ok
+    gate.add_product(GTIN, "Oil2", "engine_oil", imported=True, importer_name="Acme Limited")
+    with psycopg.connect(gate._dsn) as c:
+        c.execute("UPDATE approvals SET holder_name=NULL WHERE agency='CAC'")
+    assert reasons(gate.check(GTIN, "order")) == {("CAC", "company"): "importer_unconfirmed"}
+
+
+def test_an_imported_product_with_no_registered_importer_fails_closed(gate):
+    gate.add_product(GTIN, "Oil", "engine_oil", imported=True)
+    for agency, atype in (("CAC", "company"), ("NMDPRA", "approval"), ("SON", "soncap_product_certificate")):
+        confirm(gate, GTIN, agency, atype)
+    assert set(reasons(gate.check(GTIN, "order")).values()) == {"importer_not_registered"}
+
+
+def test_a_second_matching_approval_can_satisfy_a_mismatched_one(gate):
+    imported_oil(gate)
+    confirm(gate, GTIN, "CAC", "company", ref="R-other", holder="Someone Else Ltd")
+    assert gate.check(GTIN, "order").ok  # the first CAC record still matches
+
+
+def test_the_shipment_certificate_must_name_the_importer_too(gate):
+    gate.add_product(GTIN, "Oil", "engine_oil", imported=True, standard_applies=True, importer_name="Acme Limited")
+    for agency, atype in (("CAC", "company"), ("NMDPRA", "approval"), ("SON", "soncap_product_certificate")):
+        confirm(gate, GTIN, agency, atype)
+    confirm(gate, GTIN, "SON", "soncap_conformity", ref="CoC-1", batch_id="LOT1", holder="Other Ltd")
+    assert reasons(gate.check(GTIN, "release", "LOT1")) == {("SON", "soncap_conformity"): "importer_mismatch"}
+
+
+def test_local_products_are_not_checked_for_an_importer(gate):
+    gate.add_product(GTIN, "Soap", "cosmetics_detergents")
+    confirm(gate, GTIN, "CAC", "company", holder=None)
+    confirm(gate, GTIN, "NAFDAC", "registered_product", holder="Anyone")
+    assert gate.check(GTIN, "order").ok

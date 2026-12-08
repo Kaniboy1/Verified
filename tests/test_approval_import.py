@@ -88,3 +88,12 @@ def test_adapter_can_rename_columns(gate, pg_clean):
 
     text = f"Barcode,Type,RegNo,State,Valid To\n{GTIN},greenbook,G,Valid,2027-01-01\n"
     assert import_daily_file(gate, Odd("NAFDAC"), text).applied == 1
+
+
+def test_daily_file_carries_the_holder_name_for_the_importer_match(gate, pg_clean):
+    gate.add_product(GTIN, "Oil", "engine_oil", imported=True, importer_name="Acme Limited")
+    text = f"gtin,approval_type,reference,status,expires_on,holder_name\n{GTIN},approval,N-1,active,2027-06-30,ACME LTD\n"
+    s = import_daily_file(gate, CsvAdapter("NMDPRA"), text)
+    assert s.applied == 1
+    with psycopg.connect(pg_clean) as c:
+        assert c.execute("SELECT holder_name FROM approvals WHERE reference='N-1'").fetchone()[0] == "ACME LTD"

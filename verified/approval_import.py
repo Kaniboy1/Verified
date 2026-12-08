@@ -39,6 +39,7 @@ class Row:
     status: str
     expires_on: Optional[date] = None
     batch_id: Optional[str] = None
+    holder_name: Optional[str] = None
 
 
 @dataclass
@@ -52,7 +53,7 @@ class ImportSummary:
 
 class CsvAdapter:
     """Reads a file with the columns gtin, approval_type, reference, status,
-    expires_on (YYYY-MM-DD, may be empty) and optionally batch_id. One adapter
+    expires_on (YYYY-MM-DD, may be empty) and optionally batch_id and holder_name (the company named on the approval). One adapter
     per agency; an agency whose file differs subclasses this and renames its
     columns in `columns`."""
 
@@ -80,7 +81,8 @@ class CsvAdapter:
                 except ValueError:
                     yield (n, f"bad date '{get('expires_on')}'")
                     continue
-            yield Row(n, gtin, self.agency, atype, ref, STATUS_WORDS[word], expires, get("batch_id") or None)
+            yield Row(n, gtin, self.agency, atype, ref, STATUS_WORDS[word], expires, get("batch_id") or None,
+                      get("holder_name") or None)
 
 
 def import_daily_file(gate: ApprovalGate, adapter, text: str, audit=None, actor: str = "daily-import") -> ImportSummary:
@@ -96,7 +98,7 @@ def import_daily_file(gate: ApprovalGate, adapter, text: str, audit=None, actor:
                 summary.skipped.append(f"line {item.line}: an officer {held[1]} this; only an officer can restore it")
                 continue
             gate.record(item.gtin, item.agency, item.approval_type, item.reference, "daily_file",
-                        item.expires_on, item.batch_id, item.status)
+                        item.expires_on, item.batch_id, item.status, item.holder_name)
             summary.applied += 1
         except psycopg.errors.ForeignKeyViolation:
             summary.skipped.append(f"line {item.line}: product {item.gtin} is not registered")
@@ -125,10 +127,11 @@ def officer_set(gate: ApprovalGate, approval_id: int, status: str, officer: str,
 
 def officer_record(gate: ApprovalGate, officer: str, audit, gtin: str, agency: str, approval_type: str,
                    reference: str, status: str = "confirmed", expires_on: Optional[date] = None,
-                   batch_id: Optional[str] = None, note: str = "") -> int:
+                   batch_id: Optional[str] = None, note: str = "",
+                   holder_name: Optional[str] = None) -> int:
     """An officer enters an approval the agency's file does not carry."""
     if not officer:
         raise ValueError("an officer account is required")
-    aid = gate.record(gtin, agency, approval_type, reference, "officer", expires_on, batch_id, status)
+    aid = gate.record(gtin, agency, approval_type, reference, "officer", expires_on, batch_id, status, holder_name)
     audit.append(officer, f"approval.{status}", f"approval {aid} {gtin} {agency} {approval_type}" + (f": {note}" if note else ""))
     return aid
