@@ -1,18 +1,23 @@
 # Approval gate (tickets J1, J2)
 
-Verified issues no codes for a product until every approval its category needs has been confirmed with the agency that granted it. The gate checks three times: when the product is registered (`register`), when codes are ordered (`order`) and before the batch is released (`release`). `PgRegistry` calls it at order and release when it is given a gate. A failure names each approval that failed and why: missing, pending, expired, suspended, withdrawn, rejected, an unregistered product, or a category with no rules.
+Verified issues no codes for a product until every approval its category needs has been confirmed with the agency that granted it. The gate checks three times: when the product is registered (`register`), when codes are ordered (`order`) and before the batch is released (`release`). `PgRegistry` calls it at order and release when it is given a gate. A failure names each approval that failed and why: missing, pending, expired, suspended, withdrawn, rejected, an unregistered product, a category with no rules, or an importer problem (see below).
 
 ## Tables
-- `approvals`: one record per approval a product holds. Agency, type, reference, expiry, status, source (data link, daily file or officer confirmation), when confirmed and last checked. A per-shipment approval carries the batch ID.
+- `approvals`: one record per approval a product holds. Agency, type, reference, expiry, status, source (data link, daily file or officer confirmation), when confirmed and last checked, and the holder name the agency shows. A per-shipment approval carries the batch ID.
 - `category_requirements`: which approvals each category needs. Rows that share an `alt_group` are alternatives. A condition limits a row (imported, local, standard applies). Category `*` applies to every category. Rows marked per-batch are checked at release against that batch's own approval, such as a SONCAP certificate of conformity.
 
 The starting rules are in `sql/004_approvals.sql`. They are read from the approval-checks paper of 4 Dec 2026, and each agency has yet to confirm them.
+
+## Importer match (J2, migration `008_importer_match.sql`, 8 Dec 2026)
+An imported product carries its registered importer's name (`products.importer_name`). Every approval that counts towards an imported product, including the per-shipment certificate at release, must show a holder name (`approvals.holder_name`) that matches it. Names are compared ignoring case, punctuation and spacing, with "Ltd" and "Limited" treated as the same word; any other difference is a mismatch ("Acme Ltd" and "Acme Nigeria Ltd" are different companies). Three failures are named: `importer_not_registered` (the product has no importer name), `importer_unconfirmed` (the approval has no holder name) and `importer_mismatch`. All fail closed. Local products are not checked. The holder name comes from a `holder_name` column in an agency's daily file or from the officer who enters the approval. A second approval of the same type that does match still satisfies the requirement.
+
+Not covered: the CAC status of the importer. That needs the CAC register or an officer's confirmation, and is still open.
 
 ## Switching it on
 `wsgi.py` creates the gate only when `VERIFIED_APPROVAL_GATE=on`. It is off by default: until products and approvals are entered, turning it on would stop every order on staging.
 
 ## Not built yet
-- The importer's name matching the registration, and CAC status of the importer (J2, rest).
+- The CAC status of the importer (see above).
 - The `register` stage has no product registration flow calling it yet.
 
 ## Getting approvals in (ticket J3)
