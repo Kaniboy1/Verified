@@ -314,6 +314,15 @@ class PgRegistry(PgChecks):
             applied_set = self._members(in_block, applied)
             spoiled_set = self._members(in_block, spoiled)
             unused_set = self._members(in_block, unused)
+            # Codes the print house already voided (failed read-back, destroyed, lost roll)
+            # are accounted for; the maker need not list them, and cannot apply or return them.
+            pre_voided = {
+                r[0] for r in conn.execute(
+                    "SELECT serial_num FROM codes WHERE block_id=%s AND void_reason IS NOT NULL", (block_id,)
+                )
+            }
+            if pre_voided & (applied_set | unused_set):
+                raise RegistryError("a code the print house voided cannot be applied or reported unused")
             if (applied_set & spoiled_set) or (applied_set & unused_set) or (spoiled_set & unused_set):
                 raise RegistryError("a code can be in only one of applied, spoiled and unused")
             conn.execute("UPDATE codes SET reported_unused=false WHERE block_id=%s", (block_id,))
@@ -330,7 +339,7 @@ class PgRegistry(PgChecks):
                     "UPDATE codes SET state='issued', reported_unused=true WHERE serial_num = ANY(%s)",
                     (sorted(unused_set),),
                 )
-            reconciled = (applied_set | spoiled_set | unused_set) == set(in_block)
+            reconciled = (applied_set | spoiled_set | unused_set | pre_voided) == set(in_block)
             conn.execute(
                 "UPDATE blocks SET reported=true, reconciled=%s WHERE block_id=%s",
                 (reconciled, block_id),
