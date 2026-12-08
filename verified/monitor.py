@@ -182,6 +182,44 @@ def _audit_result(env, alerter) -> Result:
         return Result("audit", False, f"audit check could not run: {type(exc).__name__}")
 
 
+QUEUE_MAX_WAIT_S = 300
+QUEUE_DEAD_DAYS = 7
+
+
+def check_queue(dsn: str, max_wait_s: int = QUEUE_MAX_WAIT_S, dead_days: int = QUEUE_DEAD_DAYS, query=None) -> Result:
+    """The write queue (C1): the oldest job still waiting, and jobs set aside as dead in the
+    last few days. A stopped worker shows up as a growing wait."""
+    try:
+        if query is not None:
+            waiting, oldest_s, dead = query()
+        else:
+            import psycopg
+
+            with psycopg.connect(dsn, connect_timeout=5) as conn:
+                waiting, oldest_s, dead = conn.execute(
+                    "SELECT count(*) FILTER (WHERE status IN ('pending','running')),"
+                    " COALESCE(EXTRACT(EPOCH FROM now() - min(enqueued_at) FILTER (WHERE status IN ('pending','running'))), 0),"
+                    " count(*) FILTER (WHERE status='dead' AND enqueued_at > now() - make_interval(days => %s))"
+                    " FROM write_queue", (dead_days,),
+                ).fetchone()
+    except Exception as exc:
+        return Result("queue", False, f"queue check could not run: {type(exc).__name__}")
+    problems = []
+    if oldest_s > max_wait_s:
+        problems.append(f"oldest of {waiting} waiting jobs is {int(oldest_s // 60)} min old (limit {max_wait_s // 60})")
+    if dead:
+        problems.append(f"{dead} jobs set aside as dead in the last {dead_days} days")
+    if problems:
+        return Result("queue", False, "; ".join(problems))
+    return Result("queue", True, f"{waiting} waiting, none overdue, no dead jobs")
+
+
+def _queue_result(env) -> Result:
+    if not env.get("VERIFIED_DSN"):
+        return Result("queue", True, "skipped: VERIFIED_DSN not set")
+    return check_queue(env["VERIFIED_DSN"], int(env.get("VERIFIED_QUEUE_MAX_WAIT", QUEUE_MAX_WAIT_S)))
+
+
 def _approvals_result(env, days: int = 30) -> Result:
     """Approvals that lapse soon (J4). Only when the database is configured."""
     if not env.get("VERIFIED_DSN"):
@@ -201,7 +239,7 @@ def _approvals_result(env, days: int = 30) -> Result:
 
 def main(env=os.environ) -> int:
     urls = [u for u in env.get("VERIFIED_MONITOR_URLS", "http://127.0.0.1:8000/health,http://127.0.0.1:8001/health").split(",") if u]
-    units = [u for u in env.get("VERIFIED_MONITOR_UNITS", "verified-core,verified-check").split(",") if u]
+    units = [u for u in env.get("VERIFIED_MONITOR_UNITS", "verified-core,verified-check,verified-queue").split(",") if u]
     results = [
         check_health(urls),
         check_disk(env.get("VERIFIED_MONITOR_DISK_PATH", "/")),
@@ -211,6 +249,7 @@ def main(env=os.environ) -> int:
     alerter = Alerter.from_env(env)
     results.append(_audit_result(env, alerter))
     results.append(_approvals_result(env))
+    results.append(_queue_result(env))
     run_checks(results, alerter, env.get("VERIFIED_MONITOR_STATE", "/var/lib/verified-monitor.json"),
                hostname=env.get("VERIFIED_HOSTNAME", "staging"))
     for r in results:

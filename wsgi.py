@@ -11,6 +11,8 @@ Settings come from environment variables (never from the repo):
                         each worker counts in its own memory
   VERIFIED_SHORT_CODE_KEY  hex key (at least 16 bytes) for short-code hashing;
                         without it short codes are switched off
+  VERIFIED_TILL_ROUTES  set to "on" to serve the till check routes under /till/v1
+                        (needs till tokens: python -m verified.tillctl issue ...)
   VERIFIED_APPROVAL_GATE  set to "on" to refuse code orders and releases for a
                         product whose regulatory approvals are not confirmed
                         (tickets J1, J2). Off by default until products and
@@ -42,7 +44,19 @@ def build():
     gate = ApprovalGate(dsn) if os.environ.get("VERIFIED_APPROVAL_GATE") == "on" else None
     registry = PgRegistry(dsn, serials, signer, current_key, hasher=hasher, gate=gate)
     limiter = build_limiter(os.environ.get("VERIFIED_REDIS_URL"))
-    return create_app(registry, os.environ["VERIFIED_DOMAIN"], os.environ.get("VERIFIED_API_KEY", ""), limiter=limiter)
+    app = create_app(registry, os.environ["VERIFIED_DOMAIN"], os.environ.get("VERIFIED_API_KEY", ""), limiter=limiter)
+    if os.environ.get("VERIFIED_TILL_ROUTES") == "on":
+        from verified.till_check import TillCheck
+        from verified.till_ops import TillOps
+        from verified.till_queue import queue_events
+        from verified.till_routes import till_blueprint
+        from verified.till_tokens import TillTokens
+        from verified.write_queue import PgQueue
+
+        queue = PgQueue(dsn)
+        till = TillCheck(dsn, registry, event_sink=queue_events(queue))
+        app.register_blueprint(till_blueprint(till, TillOps(till), TillTokens(dsn), queue))
+    return app
 
 
 app = build()
