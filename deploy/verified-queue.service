@@ -1,0 +1,14 @@
+[Unit]
+Description=Verified write queue worker
+After=postgresql.service
+
+[Service]
+User=verified
+WorkingDirectory=/opt/verified/app
+EnvironmentFile=/etc/verified-queue.env
+ExecStart=/opt/verified/venv/bin/python -u -m verified.queue_worker
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
