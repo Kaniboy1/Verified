@@ -34,6 +34,7 @@ RESTRICTED_ELSEWHERE = "RESTRICTED_ELSEWHERE"
 SCAN_CODE = "SCAN_CODE"
 OLDER_STOCK = "OLDER_STOCK"
 NO_CODE = "NO_CODE"
+NOT_RECEIVED = "NOT_RECEIVED"
 
 
 class TillError(RegistryError):
@@ -75,7 +76,7 @@ class TillCheck:
     # ------------------------------------------------------------ enrolled list and modes
 
     def enrol(self, store_id: str, gtin: str, actor: str, allowance: int, now: Optional[datetime] = None,
-              mode: str = "TRANSITION", reason: str = "go-live count") -> None:
+              mode: str = "TRANSITION", reason: str = "go-live count", require_receipt: bool = False) -> None:
         """Put a product on a store's enrolled list. The allowance is the field count of older
         uncoded units at go-live; the limit is day 14."""
         self._require_staff(actor, reason)
@@ -84,10 +85,11 @@ class TillCheck:
         t = _now(now)
         with psycopg.connect(self._dsn) as conn:
             conn.execute(
-                "INSERT INTO till_enrolled (store_id, gtin, mode, allowance, go_live, limit_at)"
-                " VALUES (%s,%s,%s,%s,%s,%s)"
-                " ON CONFLICT (store_id, gtin) DO UPDATE SET mode=EXCLUDED.mode, allowance=EXCLUDED.allowance",
-                (store_id, gtin, mode, allowance, t, t + timedelta(days=LIMIT_DAYS)),
+                "INSERT INTO till_enrolled (store_id, gtin, mode, allowance, go_live, limit_at, require_receipt)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s)"
+                " ON CONFLICT (store_id, gtin) DO UPDATE SET mode=EXCLUDED.mode, allowance=EXCLUDED.allowance,"
+                " require_receipt=EXCLUDED.require_receipt",
+                (store_id, gtin, mode, allowance, t, t + timedelta(days=LIMIT_DAYS), require_receipt),
             )
         self._log(actor, "till.enrolled", f"store {store_id} {gtin} {mode} allowance {allowance}: {reason}")
 
@@ -189,17 +191,17 @@ class TillCheck:
         t = _now(now)
         with psycopg.connect(self._dsn) as conn:
             enrol = conn.execute(
-                "SELECT mode, allowance, limit_at FROM till_enrolled WHERE store_id=%s AND gtin=%s",
+                "SELECT mode, allowance, limit_at, require_receipt FROM till_enrolled WHERE store_id=%s AND gtin=%s",
                 (store_id, gtin),
             ).fetchone()
         if enrol is None:
             return TillResult(SELL, detail={"enrolled": False})   # not on the list: no check, sell as normal
-        mode = self._effective(*enrol, t)
+        mode = self._effective(enrol[0], enrol[1], enrol[2], t)
         if code is None:
             if not no_code:
                 return self._event(store_id, sale_id, gtin, None, SCAN_CODE, t)
             return self._older_stock(store_id, sale_id, gtin, mode, t)
-        return self._coded(store_id, sale_id, gtin, code, t)
+        return self._coded(store_id, sale_id, gtin, code, t, enrol[3])
 
     def _event(self, store_id, sale_id, gtin, serial, result, t, detail=None) -> TillResult:
         with psycopg.connect(self._dsn) as conn:
@@ -226,7 +228,7 @@ class TillCheck:
             )
         return self._event(store_id, sale_id, gtin, None, OLDER_STOCK, t, {"allowance_left": left[0]})
 
-    def _coded(self, store_id, sale_id, gtin, code, t) -> TillResult:
+    def _coded(self, store_id, sale_id, gtin, code, t, require_receipt=False) -> TillResult:
         try:
             serial = _serial_num(parse_code(code).serial)
         except (InvalidCode, ValueError):
@@ -253,7 +255,16 @@ class TillCheck:
             return self._event(store_id, sale_id, gtin, serial, RESTRICTED_ELSEWHERE, t)
         if res.outcome is Outcome.SOLD:
             return self._event(store_id, sale_id, gtin, serial, SOLD, t)
+        if require_receipt and not self._received(store_id, serial):
+            return self._event(store_id, sale_id, gtin, serial, NOT_RECEIVED, t)
         return self._reserve(store_id, sale_id, gtin, serial, t)
+
+    def _received(self, store_id, serial) -> bool:
+        with psycopg.connect(self._dsn) as conn:
+            return conn.execute(
+                "SELECT 1 FROM till_transit WHERE store_id=%s AND serial_num=%s AND received_at IS NOT NULL",
+                (store_id, serial),
+            ).fetchone() is not None
 
     def _reserve(self, store_id, sale_id, gtin, serial, t) -> TillResult:
         expires = t + timedelta(minutes=RESERVATION_MINUTES)
