@@ -30,6 +30,7 @@ NOT_RELEASED = "NOT_RELEASED"
 RECALLED = "RECALLED"
 UNDER_CHECK = "UNDER_CHECK"
 COPIED = "COPIED"
+WITHDRAWN = "WITHDRAWN"
 RESTRICTED_ELSEWHERE = "RESTRICTED_ELSEWHERE"
 SCAN_CODE = "SCAN_CODE"
 OLDER_STOCK = "OLDER_STOCK"
@@ -163,7 +164,7 @@ class TillCheck:
     # ------------------------------------------------------------ holds (inspection sets these)
 
     def set_hold(self, code: str, hold: str, actor: str, reason: str, restricted_store: Optional[str] = None) -> None:
-        if hold not in ("under_check", "copied", "restricted"):
+        if hold not in ("under_check", "copied", "restricted", "withdrawn"):
             raise TillError("unknown hold")
         if hold == "restricted" and not restricted_store:
             raise TillError("a restricted code names the store it may be sold in")
@@ -269,6 +270,8 @@ class TillCheck:
             return self._event(store_id, sale_id, gtin, serial, RECALLED, t)
         if hold == "copied":
             return self._event(store_id, sale_id, gtin, serial, COPIED, t)
+        if hold == "withdrawn":
+            return self._event(store_id, sale_id, gtin, serial, WITHDRAWN, t)
         if hold == "under_check":
             return self._event(store_id, sale_id, gtin, serial, UNDER_CHECK, t)
         if hold == "restricted" and str(restricted_store) != str(store_id):
