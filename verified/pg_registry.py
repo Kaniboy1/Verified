@@ -13,6 +13,7 @@ import psycopg
 from . import crockford
 from .codes import InvalidCode, build_code, normalize_batch, parse_code, verify_signature
 from .interfaces import Hasher, Signer
+from .read_router import ReadRouter
 from .registry import (
     _balance,
     BLOCK_LIFE_DAYS,
@@ -55,9 +56,13 @@ class PgChecks:
     class alone, under a database role that can only read those two tables,
     so a flaw in the public service cannot issue, release or sell a code."""
 
-    def __init__(self, dsn: str, signer: Signer, hasher: Optional[Hasher] = None):
+    def __init__(self, dsn: str, signer: Signer, hasher: Optional[Hasher] = None,
+                 router: Optional[ReadRouter] = None):
         self._hasher = hasher
         self._dsn = dsn
+        # reads go through the router (replicas first, primary as the fallback); with none
+        # given, every read goes to the primary as before
+        self._router = router or ReadRouter(dsn)
         self._signer = signer
         self._lookups = 0
         self._count_lock = threading.Lock()
@@ -85,13 +90,12 @@ class PgChecks:
         except InvalidShortCode:
             return CheckResult(Outcome.NOT_FOUND)
         self._count_lookup()
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT c.serial_num, c.key_id, c.signature, c.state, c.gtin, c.batch_id, c.hold"
-                " FROM short_codes s JOIN codes c ON c.serial_num = s.serial_num"
-                " WHERE s.code_hash=%s",
-                (self._hasher.hash_short_code(digits),),
-            ).fetchone()
+        row = self._router.fetchone(
+            "SELECT c.serial_num, c.key_id, c.signature, c.state, c.gtin, c.batch_id, c.hold"
+            " FROM short_codes s JOIN codes c ON c.serial_num = s.serial_num"
+            " WHERE s.code_hash=%s",
+            (self._hasher.hash_short_code(digits),),
+        )
         if row is None:
             return CheckResult(Outcome.NOT_FOUND)
         serial_num, key_id, signature, state, gtin, batch, hold = row
@@ -119,11 +123,10 @@ class PgChecks:
 
     def _fetch(self, serial: str):
         self._count_lookup()
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT gtin, batch_id, key_id, signature, state, hold FROM codes WHERE serial_num=%s",
-                (_serial_num(serial),),
-            ).fetchone()
+        row = self._router.fetchone(
+            "SELECT gtin, batch_id, key_id, signature, state, hold FROM codes WHERE serial_num=%s",
+            (_serial_num(serial),),
+        )
         if row is None:
             return None
         gtin, batch, key_id, signature, state, hold = row
@@ -160,12 +163,11 @@ class PgChecks:
     def _advisory(self, gtin: str, batch: str) -> Optional[str]:
         """The strongest active hold on this product or batch. A lookup that fails
         raises, so a check never shows a plain Genuine when it could not look."""
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT level FROM market_holds WHERE gtin=%s AND cleared_at IS NULL"
-                " AND (batch_id IS NULL OR batch_id=%s) ORDER BY (level='red') DESC LIMIT 1",
-                (gtin, batch),
-            ).fetchone()
+        row = self._router.fetchone(
+            "SELECT level FROM market_holds WHERE gtin=%s AND cleared_at IS NULL"
+            " AND (batch_id IS NULL OR batch_id=%s) ORDER BY (level='red') DESC LIMIT 1",
+            (gtin, batch),
+        )
         return row[0] if row else None
 
 
