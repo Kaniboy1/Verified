@@ -286,6 +286,81 @@ def people_blueprint(till, ops, sessions, till_tokens, printer_tokens, print_hou
             audit.append(acct.login, "token.revoked", f"{kind} {b.get('party_id')} {b.get('label')}")
         return jsonify(revoked=n)
 
+    # ------------------------------------------------------------ who owns what
+
+    owner_dsn = (print_house or packing)._dsn if (print_house or packing) else None
+
+    def _owner_query(sql, args):
+        with psycopg.connect(owner_dsn) as conn:
+            return conn.execute(sql, args).fetchone()
+
+    def _check_owner(acct, row, what):
+        """row is (owner_party_id,) or None when the thing does not exist."""
+        if row is None:
+            raise PrintError(f"unknown {what}")
+        if acct.role is Role.ADMIN:                  # Verified staff may act for any company
+            return
+        if acct.party_id is None:
+            raise PermissionDenied("this login is not linked to a company; ask Verified staff")
+        if row[0] is None or str(row[0]) != str(acct.party_id):
+            raise PermissionDenied(f"this {what} does not belong to your company")
+
+    def own_gtin(acct, gtin):
+        _check_owner(acct, _owner_query("SELECT owner_party_id FROM products WHERE gtin=%s", (gtin,)), "product")
+
+    def own_block(acct, block_id):
+        _check_owner(acct, _owner_query(
+            "SELECT p.owner_party_id FROM blocks b LEFT JOIN products p ON p.gtin=b.gtin WHERE b.block_id=%s",
+            (block_id,)), "block")
+
+    def own_print_run(acct, run_id):
+        _check_owner(acct, _owner_query(
+            "SELECT p.owner_party_id FROM print_runs r JOIN blocks b ON b.block_id=r.block_id"
+            " LEFT JOIN products p ON p.gtin=b.gtin WHERE r.run_id=%s", (run_id,)), "print run")
+
+    def own_roll(acct, roll_id):
+        _check_owner(acct, _owner_query(
+            "SELECT p.owner_party_id FROM label_rolls l JOIN print_runs r ON r.run_id=l.run_id"
+            " JOIN blocks b ON b.block_id=r.block_id LEFT JOIN products p ON p.gtin=b.gtin"
+            " WHERE l.roll_id=%s", (roll_id,)), "roll")
+
+    def own_carton(acct, carton_id):
+        _check_owner(acct, _owner_query(
+            "SELECT p.owner_party_id FROM cartons c JOIN blocks b ON b.block_id=c.block_id"
+            " LEFT JOIN products p ON p.gtin=b.gtin WHERE c.carton_id=%s", (carton_id,)), "carton")
+
+    @bp.post("/staff/v1/products/owner")
+    @guarded(admin=True)
+    def product_owner(acct):
+        b = h.body()
+        gtin, party = h.text(b, "gtin", 14), h.text(b, "party_id", 40)
+        if not GTIN.match(gtin) or not UUID.match(party):
+            raise TillError("gtin must be 14 digits and party_id a company id")
+        try:
+            with psycopg.connect(owner_dsn or till._dsn) as conn:
+                n = conn.execute("UPDATE products SET owner_party_id=%s WHERE gtin=%s", (party, gtin)).rowcount
+        except psycopg.errors.ForeignKeyViolation:
+            raise TillError("no such company")
+        if n == 0:
+            raise TillError("no such product")
+        if audit is not None:
+            audit.append(acct.login, "product.owner_set", f"{gtin} -> {party}")
+        return jsonify(ok=True)
+
+    @bp.post("/staff/v1/accounts/maker")
+    @guarded(admin=True)
+    def make_maker(acct):
+        b = h.body()
+        party = h.text(b, "party_id", 40)
+        if not UUID.match(party):
+            raise TillError("party_id must be the company's id")
+        accounts = sessions._accounts
+        try:
+            accounts.create_account(h.text(b, "login", 64), h.text(b, "pin", 80), Role.MAKER, acct.login, party_id=party)
+        except psycopg.errors.ForeignKeyViolation:
+            raise TillError("no such company")
+        return jsonify(ok=True)
+
     # ------------------------------------------------------------ maker: labels and packing
 
     if print_house is not None:
@@ -303,11 +378,13 @@ def people_blueprint(till, ops, sessions, till_tokens, printer_tokens, print_hou
             units = b.get("units")
             if not GTIN.match(gtin) or not isinstance(units, int) or isinstance(units, bool) or not 0 < units <= 1_000_000:
                 raise TillError("gtin must be 14 digits and units a whole number")
+            own_gtin(acct, gtin)
             return jsonify(_clean(print_house.order_labels(gtin, h.text(b, "batch", 40), units, printer_party(b), acct.login)))
 
         @bp.post("/maker/v1/print/runs/<int:run_id>/seal")
         @guarded("code.order")
         def seal(acct, run_id):
+            own_print_run(acct, run_id)
             try:
                 point = bytes.fromhex(h.text(h.body(), "printer_point", 200))
             except ValueError:
@@ -317,12 +394,14 @@ def people_blueprint(till, ops, sessions, till_tokens, printer_tokens, print_hou
         @bp.get("/maker/v1/print/runs/<int:run_id>")
         @guarded("code.order")
         def run_status(acct, run_id):
+            own_print_run(acct, run_id)
             return jsonify(_clean(print_house.status(run_id)))
 
         for action in ("deliver", "return"):
             def make(action):
                 @guarded("code.order")
                 def roll(acct, roll_id):
+                    own_roll(acct, roll_id)
                     (print_house.deliver_roll if action == "deliver" else print_house.return_roll)(roll_id, acct.login)
                     return jsonify(ok=True)
                 roll.__name__ = f"roll_{action}"
@@ -332,6 +411,7 @@ def people_blueprint(till, ops, sessions, till_tokens, printer_tokens, print_hou
         @bp.post("/maker/v1/print/rolls/<roll_id>/lost")
         @guarded("code.order")
         def roll_lost(acct, roll_id):
+            own_roll(acct, roll_id)
             return jsonify(voided=print_house.lost_roll(roll_id, acct.login))
 
         # the print house, with its own token: only runs ordered to it
@@ -389,27 +469,32 @@ def people_blueprint(till, ops, sessions, till_tokens, printer_tokens, print_hou
         @guarded("batch.release")
         def open_carton(acct):
             b = h.body()
+            own_block(acct, h.text(b, "block_id", 64))
             packing.open_carton(h.text(b, "block_id", 64), h.text(b, "carton_id", 64), acct.login)
             return jsonify(ok=True)
 
         @bp.post("/maker/v1/pack/cartons/<carton_id>/scan")
         @guarded("batch.release")
         def pack_scan(acct, carton_id):
+            own_carton(acct, carton_id)
             return jsonify(result=packing.scan_unit(carton_id, h.text(h.body(), "code", 64), acct.login))
 
         @bp.post("/maker/v1/pack/cartons/<carton_id>/close")
         @guarded("batch.release")
         def close(acct, carton_id):
+            own_carton(acct, carton_id)
             return jsonify(_clean(packing.close_carton(carton_id, acct.login)))
 
         @bp.get("/maker/v1/pack/blocks/<block_id>")
         @guarded("batch.release")
         def progress(acct, block_id):
+            own_block(acct, block_id)
             return jsonify(_clean(packing.progress(block_id)))
 
         @bp.post("/maker/v1/pack/blocks/<block_id>/report")
         @guarded("batch.release")
         def pack_report(acct, block_id):
+            own_block(acct, block_id)
             b = h.body()
             ok = packing.report_from_scans(block_id, h.codes(b, "spoiled"), h.codes(b, "unused"), acct.login)
             return jsonify(balanced=bool(ok))

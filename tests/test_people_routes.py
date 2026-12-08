@@ -3,7 +3,7 @@ import psycopg
 import pytest
 from flask import Flask
 
-from tests.conftest import GTIN
+from tests.conftest import GTIN, OTHER_GTIN
 from tests.test_till_check import audit, live, party, reg, store, store_b  # noqa: F401
 from verified.access import Role
 from verified.accounts import AccountService
@@ -52,8 +52,8 @@ def hdr(t):
     return {"Authorization": f"Bearer {t}"}
 
 
-def sign_in(client, accounts, login, role, path="staff"):
-    accounts.create_account(login, PIN, role, actor="test")
+def sign_in(client, accounts, login, role, path="staff", party_id=None):
+    accounts.create_account(login, PIN, role, actor="test", party_id=party_id)
     r = client.post(f"/{path}/v1/login", json={"login": login, "pin": PIN})
     assert r.status_code == 200, r.get_json()
     return r.get_json()["token"]
@@ -65,8 +65,24 @@ def staff(client, accounts):
 
 
 @pytest.fixture
-def maker(client, accounts):
-    return sign_in(client, accounts, "mo.maker", Role.MAKER, "maker")
+def maker_co(pg_clean):
+    """The maker's company, which owns the test product."""
+    co = party(pg_clean, "Maker Co")
+    with psycopg.connect(pg_clean) as c:
+        c.execute("INSERT INTO products (gtin, name, category, owner_party_id) VALUES (%s,'Item','food_drink_water',%s)"
+                  " ON CONFLICT (gtin) DO UPDATE SET owner_party_id=EXCLUDED.owner_party_id", (GTIN, co))
+    return co
+
+
+@pytest.fixture
+def maker(client, accounts, maker_co):
+    return sign_in(client, accounts, "mo.maker", Role.MAKER, "maker", party_id=maker_co)
+
+
+@pytest.fixture
+def rival(client, accounts, pg_clean, maker_co):
+    """A maker from a different company."""
+    return sign_in(client, accounts, "ro.rival", Role.MAKER, "maker", party_id=party(pg_clean, "Rival Co"))
 
 
 def test_sign_in_rules(client, accounts, staff):
@@ -208,3 +224,79 @@ def test_pages_are_served_with_a_locked_down_policy(client):
         csp = r.headers["Content-Security-Policy"]
         assert "connect-src 'self'" in csp and "frame-ancestors 'none'" in csp and "default-src 'none'" in csp
         assert r.headers["Cache-Control"] == "no-store"
+
+
+# ---------------------------------------------------------------- block ownership
+
+def test_a_maker_cannot_touch_another_companys_labels_or_packing(client, staff, maker, rival, reg, store):
+    reg.register_batch(GTIN, "LOT1")
+    order = client.post("/maker/v1/print/order", headers=hdr(maker),
+                        json={"gtin": GTIN, "batch": "LOT1", "units": 10, "printer": store}).get_json()
+    run, block = order["run_id"], order["block_id"]
+    pt = client.post("/staff/v1/tokens/issue", headers=hdr(staff), json={"kind": "printer", "party_id": store, "label": "press"}).get_json()["token"]
+    codes = reg.block_codes(block)
+    client.post(f"/print/v1/runs/{run}/report", headers=hdr(pt), json={"rolls": {"R1": codes[:10]}, "failed": codes[10:]})
+    assert client.post("/maker/v1/pack/cartons", headers=hdr(maker), json={"block_id": block, "carton_id": "C1"}).status_code == 200
+
+    # the rival is refused on every route that takes an id
+    r = lambda method, path, **kw: getattr(client, method)(path, headers=hdr(rival), **kw).status_code
+    assert r("post", "/maker/v1/print/order", json={"gtin": GTIN, "batch": "LOT1", "units": 5, "printer": store}) == 403
+    assert r("get", f"/maker/v1/print/runs/{run}") == 403
+    assert r("post", f"/maker/v1/print/runs/{run}/seal", json={"printer_point": "00"}) == 403
+    for action in ("deliver", "return", "lost"):
+        assert r("post", f"/maker/v1/print/rolls/R1/{action}") == 403
+    assert r("post", "/maker/v1/pack/cartons", json={"block_id": block, "carton_id": "C2"}) == 403
+    assert r("post", "/maker/v1/pack/cartons/C1/scan", json={"code": codes[0]}) == 403
+    assert r("post", "/maker/v1/pack/cartons/C1/close") == 403
+    assert r("get", f"/maker/v1/pack/blocks/{block}") == 403
+    assert r("post", f"/maker/v1/pack/blocks/{block}/report", json={"spoiled": [], "unused": []}) == 403
+
+    # nothing changed, and the owner can still carry on
+    assert client.post("/maker/v1/print/rolls/R1/deliver", headers=hdr(maker)).status_code == 200
+    assert client.get(f"/maker/v1/pack/blocks/{block}", headers=hdr(maker)).status_code == 200
+
+
+def test_unknown_ids_are_still_a_plain_refusal(client, maker):
+    assert client.get("/maker/v1/pack/blocks/B999999", headers=hdr(maker)).status_code == 400
+    assert client.post("/maker/v1/print/rolls/NOPE/deliver", headers=hdr(maker)).status_code == 400
+
+
+def test_a_product_with_no_owner_cannot_be_used_by_a_maker(client, maker, reg, pg_clean):
+    with psycopg.connect(pg_clean) as c:
+        c.execute("UPDATE products SET owner_party_id=NULL WHERE gtin=%s", (GTIN,))
+    reg.register_batch(GTIN, "LOT1")
+    assert client.post("/maker/v1/print/order", headers=hdr(maker),
+                       json={"gtin": GTIN, "batch": "LOT1", "units": 5, "printer": "x"}).status_code in (400, 403)
+    b = reg.issue_block(GTIN, "LOT1", 3)
+    assert client.get(f"/maker/v1/pack/blocks/{b.block_id}", headers=hdr(maker)).status_code == 403
+
+
+def test_a_maker_login_without_a_company_is_refused(client, accounts, reg, maker_co):
+    t = sign_in(client, accounts, "no.company", Role.MAKER, "maker")
+    reg.register_batch(GTIN, "LOT1")
+    b = reg.issue_block(GTIN, "LOT1", 3)
+    r = client.get(f"/maker/v1/pack/blocks/{b.block_id}", headers=hdr(t))
+    assert r.status_code == 403 and "company" in r.get_json()["error"]
+
+
+def test_staff_assign_owners_and_make_maker_logins(client, staff, maker, store, pg_clean):
+    co = party(pg_clean, "New Co")
+    body = {"gtin": OTHER_GTIN, "party_id": co}
+    assert client.post("/staff/v1/products/owner", headers=hdr(maker), json=body).status_code == 403
+    assert client.post("/staff/v1/products/owner", headers=hdr(staff), json=body).status_code == 400      # no such product
+    with psycopg.connect(pg_clean) as c:
+        c.execute("INSERT INTO products (gtin, name, category) VALUES (%s,'Other','food_drink_water')", (OTHER_GTIN,))
+    assert client.post("/staff/v1/products/owner", headers=hdr(staff), json=body).status_code == 200
+    with psycopg.connect(pg_clean) as c:
+        assert str(c.execute("select owner_party_id from products where gtin=%s", (OTHER_GTIN,)).fetchone()[0]) == co
+    assert client.post("/staff/v1/products/owner", headers=hdr(staff),
+                       json={"gtin": OTHER_GTIN, "party_id": "00000000-0000-0000-0000-000000000000"}).status_code == 400
+    assert client.post("/staff/v1/products/owner", headers=hdr(staff), json={"gtin": "12", "party_id": co}).status_code == 400
+
+    mk = {"login": "new.maker", "pin": PIN, "party_id": co}
+    assert client.post("/staff/v1/accounts/maker", headers=hdr(maker), json=mk).status_code == 403
+    assert client.post("/staff/v1/accounts/maker", headers=hdr(staff), json=mk).status_code == 200
+    assert client.post("/staff/v1/accounts/maker", headers=hdr(staff), json=mk).status_code == 400         # login taken
+    assert client.post("/maker/v1/login", json={"login": "new.maker", "pin": PIN}).status_code == 200
+    assert client.post("/staff/v1/accounts/maker", headers=hdr(staff),
+                       json={"login": "x.maker", "pin": PIN, "party_id": "00000000-0000-0000-0000-000000000000"}).status_code == 400
