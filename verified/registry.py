@@ -47,6 +47,8 @@ class Outcome(Enum):
     NEVER_APPLIED = "never_applied"  # voided: spoiled, or never put on a product
     LIVE = "live"
     SOLD = "sold"
+    UNDER_CHECK = "under_check"  # held for inspection (till check): neither confirmed nor accused
+    COPIED = "copied"  # inspected and found to be a copy
 
 
 class RegistryError(Exception):
