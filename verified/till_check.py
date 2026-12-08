@@ -57,11 +57,15 @@ def _now(now: Optional[datetime]) -> datetime:
 
 
 class TillCheck:
-    def __init__(self, dsn: str, registry, staff: Iterable[str] = (), audit=None):
+    def __init__(self, dsn: str, registry, staff: Iterable[str] = (), audit=None, event_sink=None):
         self._dsn = dsn
         self._registry = registry
         self._staff: Set[str] = set(staff)
         self._audit = audit
+        # where scan events go. None writes them straight to the database; a function (see
+        # till_queue.queue_events) sends them through the write queue. If the sink fails the
+        # event is written directly: the log is never dropped.
+        self._event_sink = event_sink
 
     def _log(self, actor: str, action: str, obj: str) -> None:
         if self._audit is not None:
@@ -204,12 +208,28 @@ class TillCheck:
         return self._coded(store_id, sale_id, gtin, code, t, enrol[3])
 
     def _event(self, store_id, sale_id, gtin, serial, result, t, detail=None) -> TillResult:
+        ev = {"store_id": str(store_id), "sale_id": sale_id, "gtin": gtin, "serial": serial,
+              "result": result, "at": t.isoformat()}
+        sent = False
+        if self._event_sink is not None:
+            try:
+                self._event_sink(ev)
+                sent = True
+            except Exception:  # noqa: BLE001 - never lose the log: write it directly instead
+                sent = False
+        if not sent:
+            self.record_event(ev)
+        return TillResult(result, serial, detail or {})
+
+    def record_event(self, ev: dict, event_key: Optional[str] = None) -> None:
+        """Write one scan event. With an event_key (events that came through the queue) a
+        repeat of the same key is ignored."""
         with psycopg.connect(self._dsn) as conn:
             conn.execute(
-                "INSERT INTO till_events (store_id, sale_id, gtin, serial_num, result, at) VALUES (%s,%s,%s,%s,%s,%s)",
-                (store_id, sale_id, gtin, serial, result, t),
+                "INSERT INTO till_events (store_id, sale_id, gtin, serial_num, result, at, event_key)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (event_key) WHERE event_key IS NOT NULL DO NOTHING",
+                (ev["store_id"], ev["sale_id"], ev["gtin"], ev["serial"], ev["result"], ev["at"], event_key),
             )
-        return TillResult(result, serial, detail or {})
 
     def _older_stock(self, store_id, sale_id, gtin, mode, t) -> TillResult:
         if mode == "STRICT":
