@@ -11,6 +11,7 @@ from typing import Optional
 from flask import Blueprint, jsonify, request
 
 from .till_check import TillError, TillResult
+from .till_feeds import sync_offline
 from .till_queue import confirm_sale as queued_confirm
 from .till_returns import return_unit as take_back
 
@@ -153,6 +154,6 @@ def till_blueprint(till, ops, tokens, queue=None) -> Blueprint:
                 sales.append((str(r["sale_id"])[:64], str(r["code"])[:64], at if at.tzinfo else at.replace(tzinfo=timezone.utc)))
         except (KeyError, TypeError, ValueError):
             raise TillError("each sale needs sale_id, code and at (ISO time)")
-        return jsonify(_clean(ops.sync_offline_sales(sid, text(b, "pack_id"), sales)))
+        return jsonify(_clean(sync_offline(ops, sid, text(b, "pack_id"), sales)))
 
     return bp

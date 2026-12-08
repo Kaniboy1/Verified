@@ -98,6 +98,7 @@ def build():
             from verified.packing import Packing
             from verified.people_routes import people_blueprint
             from verified.print_house import PrintHouse
+            from verified.till_feeds import feeds_blueprint
             from verified.sessions import Sessions
 
             if pepper is None:
@@ -107,6 +108,7 @@ def build():
             app.register_blueprint(people_blueprint(
                 till, ops, sessions, till_tokens, TillTokens(dsn, "printer"),
                 print_house=PrintHouse(dsn, registry, audit), packing=packing, audit=audit))
+            app.register_blueprint(feeds_blueprint(till, ops, sessions, audit))
         app.register_blueprint(ui_blueprint())
     return app
 
