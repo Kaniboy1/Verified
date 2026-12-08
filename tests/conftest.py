@@ -70,7 +70,7 @@ def pg_clean(pg_dsn):
     with psycopg.connect(pg_dsn, autocommit=True) as conn:
         # DELETE, not TRUNCATE: truncating 256 partitions costs about a second a test.
         for table in (
-            "till_events", "till_older_lines", "till_reservations", "till_enrolled", "carton_units", "cartons", "label_destruction", "label_rolls", "print_runs", "line_reports", "market_holds", "codes", "blocks", "line_certificates", "line_keys", "lines", "batches", "short_codes", "inner_codes",
+            "till_transit", "till_packs", "till_blocked", "till_sales_files", "till_overrides", "till_cases", "till_events", "till_older_lines", "till_reservations", "till_enrolled", "carton_units", "cartons", "label_destruction", "label_rolls", "print_runs", "line_reports", "market_holds", "codes", "blocks", "line_certificates", "line_keys", "lines", "batches", "short_codes", "inner_codes",
             "receipts", "tag_requests", "cases", "flags", "offline_packs", "shipments",
             "registered_devices", "key_approvals", "key_requests", "accounts", "parties", "approvals", "products",
         ):
