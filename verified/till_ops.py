@@ -81,9 +81,10 @@ class TillOps:
                      restricted_store: Optional[str] = None, now: Optional[datetime] = None) -> dict:
         """The inspector's decision. `copied`: the code is dead and the stock is withdrawn and
         swapped; three copied codes in one batch raise an amber warning. `restricted`: the
-        code may be sold only in the named store. `live`: false alarm only."""
-        if outcome not in ("copied", "restricted", "live"):
-            raise TillError("outcome must be copied, restricted or live")
+        code may be sold only in the named store. `withdrawn`: a genuine unit that must not be sold (damaged, spoiled); it is taken off
+        sale without being called a copy. `live`: false alarm, or a returned unit that passed inspection."""
+        if outcome not in ("copied", "restricted", "live", "withdrawn"):
+            raise TillError("outcome must be copied, restricted, withdrawn or live")
         if outcome == "restricted" and not restricted_store:
             raise TillError("a restricted code names the store it may be sold in")
         self._staff(inspector, reason)
@@ -103,6 +104,9 @@ class TillOps:
             elif outcome == "live":
                 conn.execute("UPDATE codes SET hold=NULL, restricted_store=NULL WHERE serial_num=%s", (serial,))
                 action = "released"
+            elif outcome == "withdrawn":
+                conn.execute("UPDATE codes SET hold='withdrawn', restricted_store=NULL WHERE serial_num=%s", (serial,))
+                action = "withdraw"
             elif outcome == "restricted":
                 conn.execute("UPDATE codes SET hold='restricted', restricted_store=%s WHERE serial_num=%s", (restricted_store, serial))
                 action = "restrict"
