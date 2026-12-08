@@ -87,16 +87,16 @@ class PgChecks:
         self._count_lookup()
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT c.serial_num, c.key_id, c.signature, c.state, c.gtin, c.batch_id"
+                "SELECT c.serial_num, c.key_id, c.signature, c.state, c.gtin, c.batch_id, c.hold"
                 " FROM short_codes s JOIN codes c ON c.serial_num = s.serial_num"
                 " WHERE s.code_hash=%s",
                 (self._hasher.hash_short_code(digits),),
             ).fetchone()
         if row is None:
             return CheckResult(Outcome.NOT_FOUND)
-        serial_num, key_id, signature, state, gtin, batch = row
+        serial_num, key_id, signature, state, gtin, batch, hold = row
         full = _full_code(serial_num, key_id, signature)
-        return self._result_for(full, state, full, gtin, batch)
+        return self._result_for(full, state, full, gtin, batch, hold)
 
     def check(self, code: str, gtin: str, batch: str) -> CheckResult:
         """Signature first; the registry is read only if it passes."""
@@ -112,31 +112,32 @@ class PgChecks:
         rec = self._fetch(parsed.serial)
         if rec is None:
             return CheckResult(Outcome.NOT_FOUND)
-        gtin, batch, full, state = rec
+        gtin, batch, full, state, hold = rec
         if not verify_signature(code, gtin, batch, self._signer):
             return CheckResult(Outcome.NOT_FOUND)
-        return self._result_for(full, state, parsed.text, gtin, batch)
+        return self._result_for(full, state, parsed.text, gtin, batch, hold)
 
     def _fetch(self, serial: str):
         self._count_lookup()
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT gtin, batch_id, key_id, signature, state FROM codes WHERE serial_num=%s",
+                "SELECT gtin, batch_id, key_id, signature, state, hold FROM codes WHERE serial_num=%s",
                 (_serial_num(serial),),
             ).fetchone()
         if row is None:
             return None
-        gtin, batch, key_id, signature, state = row
-        return gtin, batch, serial + key_id + signature, state
+        gtin, batch, key_id, signature, state, hold = row
+        return gtin, batch, serial + key_id + signature, state, hold
 
     def _lookup(self, code: str, gtin: str, batch: str) -> CheckResult:
         parsed = parse_code(code)
         rec = self._fetch(parsed.serial)
         if rec is None or rec[0] != gtin or rec[1] != batch:
             return CheckResult(Outcome.NOT_FOUND)
-        return self._result_for(rec[2], rec[3], parsed.text, rec[0], rec[1])
+        return self._result_for(rec[2], rec[3], parsed.text, rec[0], rec[1], rec[4])
 
-    def _result_for(self, full: str, state: str, presented: str, gtin: str, batch: str) -> CheckResult:
+    def _result_for(self, full: str, state: str, presented: str, gtin: str, batch: str,
+                    hold: Optional[str] = None) -> CheckResult:
         if presented != full:
             return CheckResult(Outcome.NOT_FOUND)
         st = State(state)
@@ -146,6 +147,12 @@ class PgChecks:
             return CheckResult(Outcome.NEVER_APPLIED, st)
         # a code on the market: a regulator's hold on its product or batch shows as a warning
         advisory = self._advisory(gtin, batch)
+        # an inspection hold on this one code (till check): copied is stated, anything else
+        # (under check, or restricted to another store) is shown as being checked
+        if hold == "copied":
+            return CheckResult(Outcome.COPIED, st, advisory)
+        if hold is not None:
+            return CheckResult(Outcome.UNDER_CHECK, st, advisory)
         if st is State.SOLD:
             return CheckResult(Outcome.SOLD, st, advisory)
         return CheckResult(Outcome.LIVE, st, advisory)
